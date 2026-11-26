@@ -30,6 +30,11 @@ impl TypeMap {
         self.0.insert(TypeId::of::<T>(), (type_name::<T>(), value));
     }
 
+    /// Adds every value of `other`, replacing the values of the same types.
+    pub fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
     pub fn remove<T: 'static>(&mut self) -> Option<Erased> {
         Some(self.0.remove(&TypeId::of::<T>())?.1)
     }

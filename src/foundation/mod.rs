@@ -1200,6 +1200,7 @@ fn assemble(
     let assets = Arc::new(Assets::new(std::mem::take(&mut routing.assets), config.app.debug));
     crate::storage::web::validate(&config.filesystems).map_err(StartupError::Routes)?;
     routing.routes(crate::workflow::routes);
+    parts.extend(std::mem::take(&mut routing.__parts));
     let files = routing.collect();
     let serving = table::Serving {
         boundary: boundary.clone(),

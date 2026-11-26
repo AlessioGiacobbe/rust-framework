@@ -155,6 +155,13 @@ impl Loaded {
     }
 }
 
+/// Forgets the input that middleware read from the body, so the next [`Request::from_http`] reads
+/// the request's own body. The MCP server rebuilds a request with a tool's arguments as its body.
+#[doc(hidden)]
+pub fn __forget_input(extensions: &mut http::Extensions) {
+    extensions.remove::<LoadedInput>();
+}
+
 #[derive(Clone)]
 struct LoadedInput {
     body: Loaded,

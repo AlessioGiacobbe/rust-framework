@@ -5,6 +5,7 @@ use super::router::join;
 use super::table::{Group, RouteFiles};
 use super::{Route, Router};
 use crate::embed::Embedded;
+use crate::type_map::TypeMap;
 
 type RouteFile = Box<dyn FnOnce(&mut Router)>;
 
@@ -19,6 +20,10 @@ pub struct Routing {
     pub health: Option<String>,
     #[doc(hidden)]
     pub assets: Vec<(String, Embedded)>,
+    /// What other crates register along with the routes, one value per type, such as the MCP
+    /// servers. The application keeps them as its parts.
+    #[doc(hidden)]
+    pub __parts: TypeMap,
 }
 
 impl Routing {
