@@ -77,6 +77,10 @@ required-features = ["database-sqlite"]
 name = "testing_attribute"
 path = "tests/testing_attribute.rs"
 
+[[example]]
+name = "mcp_conformance"
+required-features = ["mcp"]
+
 [[test]]
 name = "mcp"
 path = "tests/mcp.rs"
@@ -205,6 +209,7 @@ laravel_workflow = { workspace = true, features = ["testing"] }
 async-stream.workspace = true
 async-trait.workspace = true
 axum = { workspace = true, features = ["multipart"] }
+base64.workspace = true
 hex.workspace = true
 hmac.workspace = true
 md-5.workspace = true

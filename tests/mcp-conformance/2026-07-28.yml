@@ -1,0 +1,33 @@
+# The 2026-07-28 scenarios that fail until their feature lands. A listed scenario that passes fails
+# the run, so remove it then.
+server:
+  # Required client capabilities (`-32021`), and elicitation on the response stream.
+  - server-stateless
+  # Elicitation, sampling, and roots through `input_required` results. The last two only warn,
+  # which fails a baseline run too.
+  - input-required-result-basic-elicitation
+  - input-required-result-basic-sampling
+  - input-required-result-basic-list-roots
+  - input-required-result-request-state
+  - input-required-result-multiple-input-requests
+  - input-required-result-multi-round
+  - input-required-result-non-tool-request
+  - input-required-result-result-type
+  - input-required-result-tampered-state
+  - input-required-result-capability-check
+  - input-required-result-missing-input-response
+  - input-required-result-ignore-extra-params
+  # The tasks extension.
+  - tasks-lifecycle
+  - tasks-capability-negotiation
+  - tasks-wire-fields
+  - tasks-request-state-removal
+  - tasks-mrtr-input
+  - tasks-request-headers
+  - tasks-dispatch-and-envelope
+  - tasks-required-task-error
+  - tasks-mrtr-composition
+  # Raw JSON Schema 2020-12 input, with `$defs`.
+  - json-schema-2020-12
+  # `Mcp-Param-*` headers.
+  - http-custom-header-server-validation

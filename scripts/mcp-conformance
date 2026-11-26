@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Runs the MCP conformance suite (https://github.com/modelcontextprotocol/conformance) against the
+# `mcp_conformance` example, for each revision with its baseline in `tests/mcp-conformance`. Other
+# arguments go to `conformance server`, as in `scripts/mcp-conformance --scenario tools-call-error`.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+port=${PORT:-3910}
+version=${MCP_CONFORMANCE_VERSION:-0.2.0-alpha.12}
+
+cargo build --features mcp --example mcp_conformance
+PORT=$port target/debug/examples/mcp_conformance &
+server=$!
+trap 'kill $server 2>/dev/null || true' EXIT
+
+for _ in $(seq 100); do
+    curl -s -o /dev/null "http://localhost:$port/mcp" && break
+    sleep 0.2
+done
+
+conformance() {
+    npx --yes "@modelcontextprotocol/conformance@$version" server --url "http://localhost:$port/mcp" "$@"
+}
+
+if (($# > 0)); then
+    conformance "$@"
+else
+    for revision in 2026-07-28 2025-11-25; do
+        conformance --requirements "$revision" --expected-failures "tests/mcp-conformance/$revision.yml"
+    done
+fi

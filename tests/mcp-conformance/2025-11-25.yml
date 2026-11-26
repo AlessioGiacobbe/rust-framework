@@ -1,0 +1,16 @@
+# The 2025-11-25 scenarios that fail until their feature lands. A listed scenario that passes fails
+# the run, so remove it then.
+server:
+  # Logging, sampling, elicitation, and resource subscriptions.
+  - logging-set-level
+  - tools-call-with-logging
+  - tools-call-sampling
+  - tools-call-elicitation
+  - elicitation-sep1034-defaults
+  - elicitation-sep1330-enums
+  - resources-subscribe
+  - resources-unsubscribe
+  # Servers keep no sessions, so this only warns.
+  - server-sse-multiple-streams
+  # Raw JSON Schema 2020-12 input, with `$defs`.
+  - json-schema-2020-12
