@@ -20,5 +20,7 @@ pub use crate::prelude::*;
 pub use crate::queue::Job as _;
 #[cfg(feature = "database")]
 pub use crate::testing::InteractsWithDatabase;
+#[cfg(feature = "mcp")]
+pub use crate::testing::InteractsWithMcp;
 pub use crate::testing::{MakesConsoleRequests, MakesHttpRequests, RunsJobs, RunsWorkflows};
 pub use serde_json::json;

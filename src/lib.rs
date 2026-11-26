@@ -54,6 +54,7 @@
 //!
 //! | Feature | Enables |
 //! | --- | --- |
+//! | `mcp` | [Model Context Protocol](https://modelcontextprotocol.io) servers, in `laravel::mcp` |
 //! | `inertia` (default) | [Inertia](https://inertiajs.com) pages, in `laravel::inertia` |
 //! | `minijinja` (default) | `.html` views in Jinja's syntax, rendered by MiniJinja |
 //! | `database-sqlite`, `database-postgres`, `database-mysql` | Database connections for each driver, in `laravel::db`, and models in `laravel::model` |
@@ -105,6 +106,8 @@ pub mod http;
 pub mod inertia;
 pub mod lottery;
 pub mod mail;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 #[cfg(feature = "database")]
 pub mod model;
 pub mod notification;

@@ -29,6 +29,8 @@ impl ServiceProvider for ConsoleServiceProvider {
         crate::workflow::commands::register(commands);
         #[cfg(feature = "reverb")]
         laravel_reverb::reverb::register(commands);
+        #[cfg(feature = "mcp")]
+        crate::mcp::__register_commands(commands);
         #[cfg(feature = "database")]
         crate::db::register_commands(commands);
         #[cfg(feature = "database")]

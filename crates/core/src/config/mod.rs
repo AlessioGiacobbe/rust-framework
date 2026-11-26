@@ -23,6 +23,8 @@ pub mod hashing;
 pub mod inertia;
 pub mod logging;
 pub mod mail;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 #[cfg(feature = "opentelemetry")]
 pub mod opentelemetry;
 pub mod queue;
@@ -284,6 +286,9 @@ sections! {
     logging: logging::Logging,
     /// The named mailers and the default sender.
     mail: mail::Mail,
+    /// Who may call the MCP servers.
+    #[cfg(feature = "mcp")]
+    mcp: mcp::Mcp,
     /// Where and how the application exports traces to OpenTelemetry.
     #[cfg(feature = "opentelemetry")]
     opentelemetry: opentelemetry::OpenTelemetry,

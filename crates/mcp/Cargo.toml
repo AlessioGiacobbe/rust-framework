@@ -1,0 +1,50 @@
+[package]
+name = "laravel-rust-mcp"
+description = "Internal crate of Laravel for Rust: Model Context Protocol servers. Depend on `laravel-rust` instead"
+# Every crate of the framework is the `laravel` library, so type names, log targets, and the paths in compiler errors
+# read `laravel::…` wherever the code lives.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+[lib]
+name = "laravel"
+doc = false
+
+[features]
+inertia = ["laravel_core/inertia", "laravel_http/inertia"]
+
+[dependencies]
+laravel_core = { workspace = true, features = ["mcp"] }
+laravel_console.workspace = true
+laravel_http.workspace = true
+laravel-rust-mcp-macros.workspace = true
+axum.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+http.workspace = true
+inventory.workspace = true
+jiff.workspace = true
+mime_guess.workspace = true
+percent-encoding.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+# The examples in this crate's docs use the whole framework, as an application does. `scripts/rustdoc` compiles them
+# against the facade.
+laravel_facade = { package = "laravel-rust", path = "../..", features = ["mcp"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -37,6 +37,9 @@ pub use laravel_core::config::database;
 #[cfg(feature = "inertia")]
 #[doc(inline)]
 pub use laravel_core::config::inertia;
+#[cfg(feature = "mcp")]
+#[doc(inline)]
+pub use laravel_core::config::mcp;
 #[cfg(feature = "opentelemetry")]
 #[doc(inline)]
 pub use laravel_core::config::opentelemetry;

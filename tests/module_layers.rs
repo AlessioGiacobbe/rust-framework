@@ -82,6 +82,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
     ("queue", &[&["queue"]]),
     ("events", &[&["broadcast"], &["event"]]),
     ("feature", &[&["feature"]]),
+    ("mcp", &[&["mcp"]]),
     ("notifications", &[&["mail"], &["sms"], &["slack"], &["notification"]]),
     ("schedule", &[&["process"], &["schedule"]]),
     ("search", &[&["search"]]),
