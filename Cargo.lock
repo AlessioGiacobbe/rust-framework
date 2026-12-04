@@ -2149,8 +2149,9 @@ dependencies = [
 
 [[package]]
 name = "inertia-laravel-rust"
-version = "0.1.1"
-source = "git+https://github.com/inertiajs/inertia-laravel-rust?rev=b5d65b2b8d019103a5b15691f493cfc5db60d754#b5d65b2b8d019103a5b15691f493cfc5db60d754"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1841756bd70b60b62797851c51064fd07604bdddc2d9a73dd81df600915ed803"
 dependencies = [
  "axum",
  "futures-util",
@@ -2170,7 +2171,8 @@ dependencies = [
 [[package]]
 name = "inertia-laravel-rust-macros"
 version = "0.1.0"
-source = "git+https://github.com/inertiajs/inertia-laravel-rust?rev=b5d65b2b8d019103a5b15691f493cfc5db60d754#b5d65b2b8d019103a5b15691f493cfc5db60d754"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8439b71c57856c8b250f35070b4a6a2fea830ab8acf49cde0edbdc4572525f9e"
 dependencies = [
  "proc-macro2",
  "quote",

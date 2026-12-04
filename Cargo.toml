@@ -287,7 +287,7 @@ http-body = "1"
 http-body-util = "0.1"
 idna = "1"
 indexmap = { version = "2", features = ["serde"] }
-inertia-laravel-rust = { version = "0.1.1", git = "https://github.com/inertiajs/inertia-laravel-rust", rev = "b5d65b2b8d019103a5b15691f493cfc5db60d754", default-features = false }
+inertia-laravel-rust = { version = "0.1.2", default-features = false }
 infer = "0.19"
 inventory = "0.3"
 ipnet = "2"
