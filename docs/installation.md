@@ -24,17 +24,11 @@ Laravel is built on [Axum](https://docs.rs/axum) and [Tokio](https://tokio.rs), 
 <a name="creating-an-application"></a>
 ## Creating an application
 
-Before you create your first Laravel application, install Rust, Node.js, and Git on your machine.
-
-Laravel needs Rust 1.99 or later. If you don't have Rust yet, install it with [rustup](https://rustup.rs), Rust's official installer:
-
-```shell
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
-
-On Windows, download the installer from [rustup.rs](https://rustup.rs) instead. If you already have Rust, run `rustup update` to get the latest stable release.
+Before you create your first Laravel application, make sure you have Node.js and Git installed on your machine. You don't need to install Rust beforehand, because the Laravel CLI can install it for you when you create a project.
 
 Your application's frontend is built with Node.js. Download the LTS release from the [Node.js website](https://nodejs.org/en/download), which offers graphical installers for macOS and Windows. Most machines already have Git. If yours doesn't, download it from the [Git website](https://git-scm.com/downloads).
+
+Laravel needs Rust 1.99 or later. If you already have Rust installed, run `rustup update` to make sure you're on the latest stable release. Compiling Rust applications also requires a C compiler. On macOS, install Xcode's command line tools with `xcode-select --install`. On Linux, install your distribution's `build-essential` or `gcc` package, and on Windows, install the Visual Studio C++ build tools when rustup prompts you.
 
 <a name="installing-the-laravel-cli"></a>
 ### Installing the Laravel CLI
@@ -74,6 +68,8 @@ Now create your application with `laravel new`. When it asks which language you'
 laravel new example-app
 cd example-app
 ```
+
+If Rust isn't installed yet, the CLI offers to install it for you with [rustup](https://rustup.rs) before creating your application. Once it finishes, `laravel` commands work right away in the same terminal, and opening a new terminal lets you run `cargo` directly.
 
 The CLI downloads a new application into the `example-app` directory, creates its `.env` file, installs its frontend dependencies, and compiles it, so your first command starts right away. Your new application comes set up with [Inertia](inertia.md), React, TypeScript, Tailwind, and [Vite Plus](https://viteplus.dev/).
 
