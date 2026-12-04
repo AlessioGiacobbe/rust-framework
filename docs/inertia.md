@@ -28,6 +28,7 @@
 - [History encryption](#history-encryption)
 - [Asset versioning](#asset-versioning)
 - [Server-side rendering](#server-side-rendering)
+- [Inspecting requests with DevTools](#inspecting-requests-with-devtools)
 - [Testing pages](#testing-pages)
     - [Scoping assertions](#scoping-assertions)
     - [Testing partial reloads](#testing-partial-reloads)
@@ -947,6 +948,13 @@ If the SSR server is unreachable or a page fails to render, Laravel falls back t
 
 > [!NOTE]
 > If you deploy to [Laravel Cloud](https://laravel.com/cloud), Cloud can build and run your Inertia SSR server for you automatically with no extra server management.
+
+<a name="inspecting-requests-with-devtools"></a>
+## Inspecting requests with DevTools
+
+Use the [Inertia DevTools extension](https://inertiajs.com/docs/devtools) to inspect the props, status, and matched route for a visit. To start recording, set `INERTIA_DEVTOOLS_ENABLED=true` in `.env` and restart the application. Open the app on `localhost` or `127.0.0.1`, then select the **Inertia** tab in your browser's developer tools.
+
+Laravel records only when `APP_ENV=local` and the browser connects over loopback. It keeps recent entries in memory and does not record request bodies or credential headers. For client-side details such as visit grouping, run the Vite development server.
 
 <a name="testing-pages"></a>
 ## Testing pages
