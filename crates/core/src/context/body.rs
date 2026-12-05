@@ -14,7 +14,7 @@ pub struct InContext {
     body: Body,
     context: Context,
     span: Span,
-    cut_off: Pin<Box<dyn Future<Output = ()> + Send>>,
+    cut_off: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl std::fmt::Debug for InContext {
@@ -25,13 +25,15 @@ impl std::fmt::Debug for InContext {
 
 impl InContext {
     pub fn wrap(body: Body, context: Context, span: Span) -> Body {
-        let cut_off = Box::pin(context.cutting_off().fuse());
+        if body.is_end_stream() {
+            return body;
+        }
 
         Body::new(Self {
             body,
             context,
             span,
-            cut_off,
+            cut_off: None,
         })
     }
 }
@@ -46,9 +48,18 @@ impl HttpBody for InContext {
     ) -> Poll<Option<Result<Frame<Bytes>, axum_core::Error>>> {
         let this = self.get_mut();
 
-        let _entered = this.span.enter();
+        if this.context.is_cut_off() {
+            this.body = Body::empty();
+            return Poll::Ready(Some(Err(axum_core::Error::new(
+                "the server stopped before the response was sent",
+            ))));
+        }
+
+        let _entered = (!this.span.is_disabled()).then(|| this.span.enter());
         this.context.clone().sync_scope(|| {
-            if this.cut_off.as_mut().poll(cx).is_ready() {
+            if let Some(cut_off) = this.cut_off.as_mut()
+                && cut_off.as_mut().poll(cx).is_ready()
+            {
                 this.body = Body::empty();
                 return Poll::Ready(Some(Err(axum_core::Error::new(
                     "the server stopped before the response was sent",
@@ -56,12 +67,27 @@ impl HttpBody for InContext {
             }
 
             let polled = crate::errors::panic::catch_unwind_sync(|| Pin::new(&mut this.body).poll_frame(cx));
-            polled.unwrap_or_else(|panicked| {
-                this.body = Body::empty();
-                this.context.report(crate::errors::panic::into_error(&*panicked));
+            match polled {
+                Ok(Poll::Pending) => {
+                    let cut_off = this
+                        .cut_off
+                        .get_or_insert_with(|| Box::pin(this.context.cutting_off().fuse()));
+                    if cut_off.as_mut().poll(cx).is_ready() {
+                        this.body = Body::empty();
+                        return Poll::Ready(Some(Err(axum_core::Error::new(
+                            "the server stopped before the response was sent",
+                        ))));
+                    }
+                    Poll::Pending
+                }
+                Ok(ready) => ready,
+                Err(panicked) => {
+                    this.body = Body::empty();
+                    this.context.report(crate::errors::panic::into_error(&*panicked));
 
-                Poll::Ready(Some(Err(axum_core::Error::new("the response's body panicked"))))
-            })
+                    Poll::Ready(Some(Err(axum_core::Error::new("the response's body panicked"))))
+                }
+            }
         })
     }
 

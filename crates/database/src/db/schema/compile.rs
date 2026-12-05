@@ -815,7 +815,9 @@ impl Ddl {
                 Type::Year => "integer".into(),
                 Type::Binary { .. } => "bytea".into(),
                 Type::Uuid => "uuid".into(),
-                Type::Ulid => "char(26)".into(),
+                // A `Ulid` binds as text, and PostgreSQL compares a `char(26)` column with text
+                // as text, which no index on the column serves. A `varchar(26)` uses its index.
+                Type::Ulid => "varchar(26)".into(),
                 Type::IpAddress => "varchar(45)".into(),
                 Type::MacAddress => "varchar(17)".into(),
                 Type::Geometry => "geometry".into(),
@@ -1027,7 +1029,8 @@ fn literal(value: Value<'static>) -> Result<Literal<'static>> {
         Value::Double(value) => value.map_or(Literal::Null, Literal::Float),
         Value::Text(value) => value.map_or(Literal::Null, Literal::Text),
         Value::Binary(value) => value.map_or(Literal::Null, Literal::Binary),
-        value => match value.to_json()? {
+        Value::Decimal(value) => value.map_or(Literal::Null, |value| Literal::Text(value.to_string().into())),
+        value => match value.to_json_value()? {
             serde_json::Value::Null => Literal::Null,
             serde_json::Value::String(text) => Literal::Text(text.into()),
             json => Literal::Text(json.to_string().into()),

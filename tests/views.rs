@@ -81,15 +81,20 @@ async fn json_numbers_remain_numeric_in_templates() {
         "json-numbers",
         &[(
             "resources/views/numbers.html",
-            "{{ count + 1 }}|{{ nested.amount * 2 }}|{{ values[0] + 1 }}|{{ enormous }}",
+            "{{ count + 1 }}|{{ nested.amount * 2 }}|{{ values[0] + 1 }}|{{ precise }}",
         )],
     );
-    let values: serde_json::Value =
-        serde_json::from_str(r#"{"count":404,"nested":{"amount":12.00},"values":[2.5],"enormous":1e400}"#).unwrap();
+    let exact: laravel::numeric::Decimal = "12345678901234567890.1234567890".parse().unwrap();
+    let values = serde_json::json!({
+        "count": 404,
+        "nested": { "amount": 12.00 },
+        "values": [2.5],
+        "precise": exact,
+    });
 
     let markup = render(&root, view("numbers", values)).await.unwrap();
 
-    assert_eq!(markup, "405|24.0|3.5|1e+400");
+    assert_eq!(markup, "405|24.0|3.5|12345678901234567890.1234567890");
 }
 
 #[test]
@@ -384,14 +389,34 @@ mod admin {
 }
 
 async fn render_with_routes(root: &Path, view: View) -> laravel::Result<String> {
+    render_with_routes_in_order(root, view, false).await
+}
+
+async fn render_with_routes_in_order(root: &Path, view: View, reversed: bool) -> laravel::Result<String> {
     Application::configure()
         .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
-        .with_routing(|routing, _| {
-            routing.routes(|route: &mut Router| {
-                route.get("/posts", posts::index);
-                route.get("/posts/{post}", posts::show);
-                route.get("/posts/{post}/comments/{comment}", comments::show);
-                route.get("/admin/posts/{post:slug}", admin::posts::show);
+        .with_routing(move |routing, _| {
+            routing.routes(move |route: &mut Router| {
+                let mut routes: [fn(&mut Router); 4] = [
+                    |route| {
+                        route.get("/posts", posts::index);
+                    },
+                    |route| {
+                        route.get("/posts/{post}", posts::show);
+                    },
+                    |route| {
+                        route.get("/posts/{post}/comments/{comment}", comments::show);
+                    },
+                    |route| {
+                        route.get("/admin/posts/{post:slug}", admin::posts::show);
+                    },
+                ];
+                if reversed {
+                    routes.reverse();
+                }
+                for register in routes {
+                    register(route);
+                }
             });
         })
         .create()
@@ -483,6 +508,64 @@ async fn linking_to_routes_explains_what_went_wrong() {
 
     let no_id = error("no-id").await;
     assert!(no_id.contains("uses its `id`, which this one doesn't have"), "{no_id}");
+}
+
+#[tokio::test]
+async fn views_name_routes_by_whole_parts_of_their_handlers_paths_in_any_order() {
+    let root = root(
+        "route-names",
+        &[
+            (
+                "resources/views/names.html",
+                r#"{{ route("http::views::posts::index") }}
+{{ route("views::posts::index") }}
+{{ route("posts::index") }}
+{{ route("index") }}"#,
+            ),
+            ("resources/views/partial.html", r#"{{ route("ndex") }}"#),
+            ("resources/views/partial-path.html", r#"{{ route("sts::index") }}"#),
+            ("resources/views/ambiguous.html", r#"{{ route("posts::show", 1) }}"#),
+            ("resources/views/unknown.html", r#"{{ route("users::show", 1) }}"#),
+        ],
+    );
+
+    for reversed in [false, true] {
+        let render = |name: &'static str| render_with_routes_in_order(&root, view(name, ()), reversed);
+
+        let html = render("names").await.unwrap();
+        assert_eq!(
+            html.lines().collect::<Vec<_>>(),
+            ["http://localhost/posts"; 4],
+            "{html}"
+        );
+
+        let partial = render("partial").await.unwrap_err().to_string();
+        assert!(
+            partial.contains("no route's handler is `ndex`: `route:list` lists them"),
+            "{partial}"
+        );
+
+        let partial_path = render("partial-path").await.unwrap_err().to_string();
+        assert!(
+            partial_path.contains("no route's handler is `sts::index`: did you mean `http::views::posts::index`?"),
+            "{partial_path}"
+        );
+
+        let ambiguous = render("ambiguous").await.unwrap_err().to_string();
+        assert!(
+            ambiguous.contains(
+                "`posts::show` could be the handler of more than one route: name more of its path, \
+                 such as `http::views::admin::posts::show` or `http::views::posts::show`"
+            ),
+            "{ambiguous}"
+        );
+
+        let unknown = render("unknown").await.unwrap_err().to_string();
+        assert!(
+            unknown.contains("no route's handler is `users::show`: did you mean `http::views::admin::posts::show`, `http::views::comments::show`, `http::views::posts::show`?"),
+            "{unknown}"
+        );
+    }
 }
 
 fn vite_files(hot: bool) -> Vec<(&'static str, &'static str)> {

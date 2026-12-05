@@ -331,6 +331,11 @@ fn expression(filters: &[Filter]) -> String {
     filters
         .iter()
         .map(|filter| {
+            match (filter.operator, &filter.value) {
+                (Operator::Eq, Json::Null) => return format!("{} IS NULL", filter.field),
+                (Operator::Ne, Json::Null) => return format!("{} IS NOT NULL", filter.field),
+                _ => {}
+            }
             let symbol = match filter.operator {
                 Operator::Eq => "=",
                 Operator::Ne => "!=",

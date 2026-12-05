@@ -186,7 +186,7 @@ impl Context {
     }
 
     pub(super) fn change_values<R>(&self, change: impl FnOnce(&mut Values) -> R) -> R {
-        let mut values = self.state.values.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut values = self.state.cold().values.lock().unwrap_or_else(PoisonError::into_inner);
 
         change(Arc::make_mut(&mut values))
     }

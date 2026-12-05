@@ -9,7 +9,7 @@ use futures_util::TryStreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 
-use super::compile::{Conflict, Returning, Sql, Statement, compile};
+use super::compile::{Conflict, Returning, Sql, Statement, compile, whole_table};
 use super::expr::{
     Aggregate, ColumnName, ColumnRef, Direction, Expr, ExprKind, IntoColumn, IntoExpr, Order, Selection, Source,
     SourceKind, Values, col,
@@ -922,7 +922,7 @@ impl<M> Builder<M> {
             table: &self.select.from,
             rows: std::slice::from_ref(row),
             conflict: Conflict::Fail,
-            returning: Returning::Row,
+            returning: Returning::Row(&self.select.columns),
         });
         let reader = query.row_reader();
         async move {
@@ -975,14 +975,16 @@ impl<M> Builder<M> {
     /// `truncate` deletes the rows and resets the counter in a transaction or savepoint.
     ///
     /// # Errors
-    /// Fails when the query's source isn't a table or when the query fails. On SQLite, also fails
-    /// when the transaction cannot start or a transaction guard rejects it.
+    /// Fails when the query's source isn't a table, when the query has a filter, a join, `having`,
+    /// an order, a limit, or an offset, or when the query fails. On SQLite, also fails when the
+    /// transaction cannot start or a transaction guard rejects it.
     #[track_caller]
     pub fn truncate(&self) -> impl Future<Output = Result<()>> + use<M> {
         let execution = self.execution();
         let query = self.select.clone();
         async move {
             let execution = execution?;
+            whole_table(&query).map_err(|error| error.at(execution.location))?;
             let truncate = || execution.query(Statement::Truncate(&query.from));
             if execution.connection.driver() == Driver::Sqlite
                 && let SourceKind::Table { name, .. } = &query.from.0
@@ -1100,8 +1102,9 @@ impl<M> Builder<M> {
         query
     }
 
-    /// Select one aggregate. Distinct rows, groups, `having`, limits, and offsets change
-    /// which rows the aggregate sees, so those queries become a derived table.
+    /// Select one aggregate. Distinct rows, groups, `having`, limits, and offsets change which
+    /// rows the aggregate sees, so those queries become a derived table. A locked query on a
+    /// database with row locks does too, because PostgreSQL rejects a lock beside an aggregate.
     #[track_caller]
     fn aggregate(
         &self,
@@ -1118,8 +1121,12 @@ impl<M> Builder<M> {
                 || !query.having.is_empty()
                 || query.limit.is_some()
                 || query.offset.is_some();
+            let lock_subquery = !derived && query.lock.is_some() && execution.connection.driver() != Driver::Sqlite;
             resolve_union_columns(&execution, &mut query, &mut expr).await?;
-            if derived {
+            if derived || lock_subquery {
+                if lock_subquery {
+                    query.columns.clear();
+                }
                 // A model query returns its table's columns, so distinct rows are distinct models...
                 if query.distinct
                     && query.group_by.is_empty()
@@ -1150,7 +1157,6 @@ impl<M> Builder<M> {
                 if query.limit.is_none() && query.offset.is_none() {
                     query.order_by.clear();
                 }
-                query.lock = None;
                 query = Select::new(Source(SourceKind::Subquery {
                     query: Arc::new(query),
                     alias: "aggregate_table".into(),
@@ -1158,7 +1164,6 @@ impl<M> Builder<M> {
             }
             query.columns = vec![Expr(ExprKind::Aggregate(aggregate, Box::new(expr))).alias("aggregate")];
             query.order_by.clear();
-            query.lock = None;
             Ok(execution.query(Statement::Select(&query)))
         }
     }

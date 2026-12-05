@@ -2,7 +2,7 @@ use serde::Serialize;
 use sqlx::types::Json;
 
 use super::Value;
-use super::value::{EncodedJson, Nullable};
+use super::value::{EncodedJson, JsonPayload, Nullable};
 
 /// A type whose `Vec`, slice, or array binds as a JSON array.
 ///
@@ -85,19 +85,19 @@ impl Nullable for serde_json::Value {
 
 impl From<serde_json::Value> for Value<'_> {
     fn from(value: serde_json::Value) -> Self {
-        Self::Json(Some(EncodedJson(Ok(value))))
+        Self::Json(Some(EncodedJson(Ok(JsonPayload::Value(value)))))
     }
 }
 
 impl From<&serde_json::Value> for Value<'_> {
     fn from(value: &serde_json::Value) -> Self {
-        Self::Json(Some(EncodedJson(Ok(value.clone()))))
+        Self::Json(Some(EncodedJson(Ok(JsonPayload::Value(value.clone())))))
     }
 }
 
 impl From<&&serde_json::Value> for Value<'_> {
     fn from(value: &&serde_json::Value) -> Self {
-        Self::Json(Some(EncodedJson(Ok((*value).clone()))))
+        Self::Json(Some(EncodedJson(Ok(JsonPayload::Value((*value).clone())))))
     }
 }
 

@@ -507,10 +507,16 @@ impl<M: Model> Builder<M> {
 fn with_model_columns<M: Model>(mut query: Builder) -> Builder {
     // Qualified, because a joined table's columns would replace the model's columns of the same
     // names, such as `id`. Columns from `add_select` follow the model's.
-    query
-        .select
+    //
+    // Named rather than `table.*`, so a column that a migration adds while the application runs
+    // doesn't change the result of a statement a connection has already prepared. PostgreSQL
+    // refuses to run such a statement ("cached plan must not change result type").
+    let table = M::META.table;
+    let columns = M::META
         .columns
-        .insert(0, Expr::qualified(M::META.table, "*").into());
+        .iter()
+        .map(|field| Expr::qualified(table, field.name).into());
+    query.select.columns.splice(0..0, columns);
     query
 }
 

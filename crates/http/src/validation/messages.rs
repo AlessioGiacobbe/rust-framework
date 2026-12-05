@@ -148,12 +148,16 @@ pub(super) fn display_value(value: &InputValue) -> String {
         InputValue::String(value) => value.clone(),
         InputValue::Bool(value) => value.to_string(),
         InputValue::File(file) => file.client_name().to_owned(),
-        InputValue::Number(number) if number.is_i64() => number.as_i64().expect("the number is an integer").to_string(),
-        InputValue::Number(number) => float_text(
-            number
-                .as_str()
-                .parse()
-                .expect("JSON numbers have valid floating-point syntax"),
+        InputValue::Number(number) => number.as_i64().map_or_else(
+            || {
+                float_text(
+                    number
+                        .as_str()
+                        .parse()
+                        .expect("JSON numbers have valid floating-point syntax"),
+                )
+            },
+            |integer| integer.to_string(),
         ),
     }
 }

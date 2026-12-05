@@ -139,9 +139,20 @@ pub async fn find<T: RouteModel>(parts: &Parts, name: &str) -> Result<T> {
 /// them. `model` names the type to find, for error messages. This function isn't generic, so it
 /// compiles once for every model.
 fn located(parts: &Parts, name: &str, model: &str) -> Result<(__Parameter, Vec<__Parameter>)> {
+    let from_context = if parts.extensions.get::<CurrentRoute>().is_none() {
+        use crate::context::Internals as _;
+        crate::context::Context::with_current(|ctx| ctx.request()?.current_route().cloned()).flatten()
+    } else {
+        None
+    };
     let route = parts
         .extensions
         .get::<CurrentRoute>()
+        .or_else(|| {
+            from_context
+                .as_deref()
+                .and_then(|any| any.downcast_ref::<CurrentRoute>())
+        })
         .ok_or_else(|| crate::error::fail(format!("can't find a `{model}`: no route has matched")))?;
     let mut params: Vec<__Parameter> = route
         .params()

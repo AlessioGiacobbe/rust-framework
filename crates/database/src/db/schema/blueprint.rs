@@ -361,7 +361,7 @@ impl Blueprint {
         self.column(name, Type::Uuid)
     }
 
-    /// Add a ULID column, which is `char(26)`, or text on SQLite.
+    /// Add a ULID column, which is `char(26)`, `varchar(26)` on PostgreSQL, or text on SQLite.
     pub fn ulid(&mut self, name: impl Into<String>) -> &mut ColumnDefinition {
         self.column(name, Type::Ulid)
     }

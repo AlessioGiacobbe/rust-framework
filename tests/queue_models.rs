@@ -390,8 +390,8 @@ async fn model_fields_are_stored_as_keys_and_read_again_before_the_job_runs() {
     assert_eq!(
         reads,
         [
-            "select `users`.* from `users` where `users`.`id` in (?, ?)",
-            "select `posts`.* from `posts` where `posts`.`id` in (?, ?)",
+            "select `users`.`id`, `users`.`name`, `users`.`email` from `users` where `users`.`id` in (?, ?)",
+            "select `posts`.`id`, `posts`.`user_id`, `posts`.`title` from `posts` where `posts`.`id` in (?, ?)",
         ]
     );
 }

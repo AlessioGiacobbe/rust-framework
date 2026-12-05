@@ -1,7 +1,5 @@
 //! `laravel::numeric`, which the `laravel-rust` package documents.
 
-use std::borrow::Cow;
-use std::cell::Cell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
@@ -10,25 +8,6 @@ use std::str::FromStr;
 use bigdecimal::{BigDecimal, ToPrimitive as _, Zero as _};
 use serde::de::{self, Deserialize, Deserializer, Visitor};
 use serde::ser::{Serialize, Serializer};
-
-thread_local! {
-    static REJECT_NUMBER_MAP: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Runs `decode` while rejecting `serde_json`'s `$serde_json::private::Number` map representation
-/// in [`Decimal::deserialize`], so untrusted object maps can never spoof a decimal value.
-pub fn without_private_number_map<T>(decode: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            REJECT_NUMBER_MAP.with(|flag| flag.set(self.0));
-        }
-    }
-
-    let previous = REJECT_NUMBER_MAP.with(|flag| flag.replace(true));
-    let _guard = Reset(previous);
-    decode()
-}
 
 /// The largest absolute base-10 exponent accepted when parsing or deserializing a [`Decimal`].
 pub const MAX_DECIMAL_EXPONENT: i64 = 1000;
@@ -261,7 +240,33 @@ impl Hash for Decimal {
 
 impl fmt::Display for Decimal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
+        // BigDecimal switches to an exponent past a few leading or trailing zeros (`0.0000001` is
+        // `1E-7`), so write plain digits whenever they would parse back as a `Decimal`...
+        if formatter.precision().is_some()
+            || (self.0.is_zero() && self.0.fractional_digit_count() <= 0)
+            || plain_digit_count(&self.0) > MAX_DECIMAL_DIGITS as u128
+        {
+            return self.0.fmt(formatter);
+        }
+
+        let plain = self.0.to_plain_string();
+        match plain.strip_prefix('-') {
+            Some(digits) => formatter.pad_integral(false, "", digits),
+            None => formatter.pad_integral(true, "", &plain),
+        }
+    }
+}
+
+/// The mantissa digits `value` has when written without an exponent, counted as
+/// [`validate_decimal_text`] counts them.
+fn plain_digit_count(value: &BigDecimal) -> u128 {
+    let digits = u128::from(value.digits());
+    let scale = value.fractional_digit_count();
+
+    if scale <= 0 {
+        digits + u128::from(scale.unsigned_abs())
+    } else {
+        digits.max(u128::from(scale.unsigned_abs()) + 1)
     }
 }
 
@@ -278,7 +283,7 @@ impl FromStr for Decimal {
 
 impl Serialize for Decimal {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
+        serializer.collect_str(self)
     }
 }
 
@@ -318,23 +323,8 @@ impl<'de> Deserialize<'de> for Decimal {
             }
 
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Decimal::try_from(value).map_err(de::Error::custom)
-            }
-
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                if REJECT_NUMBER_MAP.with(Cell::get) {
-                    return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
-                }
-                match map.next_key::<Cow<'de, str>>() {
-                    Ok(Some(key)) if key == "$serde_json::private::Number" => {
-                        let text: Cow<'de, str> = map.next_value()?;
-                        if map.next_key::<de::IgnoredAny>()?.is_some() {
-                            return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
-                        }
-                        text.parse().map_err(de::Error::custom)
-                    }
-                    _ => Err(de::Error::invalid_type(de::Unexpected::Map, &self)),
-                }
+                // Parse the shortest text that round-trips, so JSON `19.99` isn't the float's binary expansion.
+                value.to_string().parse().map_err(de::Error::custom)
             }
         }
 
@@ -517,6 +507,112 @@ mod tests {
         assert!(set.insert(extreme_neg));
         assert!(set.insert(extreme_min));
         assert!(!set.insert(extreme_pos));
+    }
+
+    #[test]
+    fn json_numbers_deserialize_to_the_decimal_they_spell() {
+        for (json, expected) in [
+            ("19.99", "19.99"),
+            ("0.1", "0.1"),
+            ("-1234.5678", "-1234.5678"),
+            ("1e-7", "0.0000001"),
+            ("5e-324", "5e-324"),
+            ("1.7976931348623157e308", "1.7976931348623157e308"),
+        ] {
+            let decoded: Decimal = serde_json::from_str(json).unwrap();
+            assert_eq!(decoded, expected.parse::<Decimal>().unwrap(), "{json}");
+        }
+    }
+
+    #[test]
+    fn displays_and_serializes_plain_digits_instead_of_an_exponent() {
+        for (text, plain) in [
+            ("0.0000001", "0.0000001"),
+            ("0.0000001000", "0.0000001000"),
+            ("-5e-7", "-0.0000005"),
+            ("1e20", "100000000000000000000"),
+            ("0e500", "0"),
+            ("-0.000", "0.000"),
+            ("19.99", "19.99"),
+        ] {
+            let value: Decimal = text.parse().unwrap();
+            assert_eq!(value.to_string(), plain, "{text}");
+            assert_eq!(serde_json::to_string(&value).unwrap(), format!("\"{plain}\""), "{text}");
+            assert_eq!(plain.parse::<Decimal>().unwrap(), value, "{text}");
+        }
+
+        let negative: Decimal = "-0.0000001".parse().unwrap();
+        assert_eq!(format!("{negative:>12}"), "  -0.0000001");
+        assert_eq!(format!("{:+}", negative.abs()), "+0.0000001");
+        assert_eq!(format!("{negative:.8}"), "-0.00000010");
+
+        for text in ["1e-1000", "1e1000", "-1.5e-999"] {
+            let value: Decimal = text.parse().unwrap();
+            let plain = value.to_string();
+            assert!(!plain.contains(['e', 'E']), "{text}");
+            assert_eq!(plain.parse::<Decimal>().unwrap(), value, "{text}");
+        }
+
+        // Digits that would not parse back, or that an extreme scale would make unbounded, keep the exponent...
+        let long: Decimal = format!("1.{}e-1000", "1".repeat(100)).parse().unwrap();
+        assert_eq!(long.to_string().parse::<Decimal>().unwrap(), long);
+        let extreme = Decimal::from_bigdecimal(BigDecimal::new(1.into(), i64::MAX));
+        assert_eq!(extreme.to_string(), "1E-9223372036854775807");
+    }
+
+    #[test]
+    fn zero_keeps_its_scale_like_non_zero_values() {
+        for (text, expected) in [
+            ("0.00", "0.00"),
+            ("0.0", "0.0"),
+            ("-0.00", "0.00"),
+            ("+0.00", "0.00"),
+            (".00", "0.00"),
+            ("0", "0"),
+            ("-0", "0"),
+            ("0e-3", "0.000"),
+            ("0e500", "0"),
+            ("0.000000000000000000000000000000", "0.000000000000000000000000000000"),
+            ("3.00", "3.00"),
+            ("10.50", "10.50"),
+            ("-10.50", "-10.50"),
+            ("123456789012345678901234567890.00", "123456789012345678901234567890.00"),
+            ("0.0000000001", "0.0000000001"),
+        ] {
+            let value: Decimal = text.parse().unwrap();
+            assert_eq!(value.to_string(), expected, "{text}");
+            assert_eq!(
+                serde_json::to_string(&value).unwrap(),
+                format!("\"{expected}\""),
+                "{text}"
+            );
+            assert_eq!(expected.parse::<Decimal>().unwrap(), value, "{text}");
+        }
+
+        let price: Decimal = "3.00".parse().unwrap();
+        assert_eq!((&price - &price).to_string(), "0.00");
+        assert_eq!((&price * Decimal::from(0)).to_string(), "0.00");
+        assert_eq!(Decimal::default().to_string(), "0");
+        assert_eq!(Decimal::from(0).with_scale(2).to_string(), "0.00");
+        assert_eq!("0.004".parse::<Decimal>().unwrap().round(2).to_string(), "0.00");
+
+        let zero: Decimal = "0.00".parse().unwrap();
+        assert_eq!(format!("{zero:>6}"), "  0.00");
+        assert_eq!(format!("{zero:+}"), "+0.00");
+        assert_eq!(format!("{zero:.1}"), "0.0");
+        assert_eq!(format!("{zero:.3}"), "0.000");
+
+        #[derive(serde::Serialize)]
+        struct Balance {
+            amount: Decimal,
+        }
+        assert_eq!(
+            serde_json::to_string(&Balance { amount: zero }).unwrap(),
+            r#"{"amount":"0.00"}"#
+        );
+
+        let unbounded = Decimal::from_bigdecimal(BigDecimal::new(0.into(), 5000));
+        assert_eq!(unbounded.to_string(), "0");
     }
 
     #[test]

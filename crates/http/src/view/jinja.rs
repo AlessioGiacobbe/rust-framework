@@ -62,7 +62,7 @@ impl MiniJinja {
         let prepare = || {
             Arc::new(Prepared {
                 environment: self.environment(template),
-                shared: json_map(template.data_layers().shared),
+                shared: Value::from_serialize(template.data_layers().shared),
             })
         };
 
@@ -179,7 +179,7 @@ impl MiniJinja {
             |state: &State, name: &str| -> Result<Value, minijinja::Error> {
                 Ok(needed_session(state, "session")?
                     .get::<serde_json::Value>(name)
-                    .map_or_else(|| Value::from(()), |value| json_value(&value)))
+                    .map_or_else(|| Value::from(()), |value| Value::from_serialize(&value)))
             },
         );
 
@@ -189,7 +189,7 @@ impl MiniJinja {
                 .or_else(|| session(state).and_then(|session| session.old::<serde_json::Value>(name)));
             value.map_or_else(
                 || default.unwrap_or_else(|| Value::from(())),
-                |value| json_value(&value),
+                |value| Value::from_serialize(&value),
             )
         });
 
@@ -227,8 +227,8 @@ impl Engine for MiniJinja {
             session.unwrap_or_default(),
             old.unwrap_or_default(),
             prepared.shared.clone(),
-            json_map(layers.request),
-            json_map(layers.view),
+            Value::from_serialize(layers.request),
+            Value::from_serialize(layers.view),
             error_context(&layers),
             Value::from(markup),
         ]);
@@ -299,7 +299,7 @@ impl Object for ErrorBag {
         Some(
             self.0
                 .get(key)
-                .map(json_value)
+                .map(Value::from_serialize)
                 .unwrap_or_else(|| Value::from(Vec::<Value>::new())),
         )
     }
@@ -331,7 +331,7 @@ impl Object for FormErrors {
         let key = key.as_str()?;
         let bag = match self.0.get(key) {
             Some(serde_json::Value::Object(map)) => ErrorBag(map.clone()),
-            Some(other) => return Some(json_value(other)),
+            Some(other) => return Some(Value::from_serialize(other)),
             None => ErrorBag(serde_json::Map::new()),
         };
         Some(Value::from_object(bag))
@@ -409,37 +409,6 @@ fn strings(args: &[Value]) -> Result<Vec<String>, minijinja::Error> {
         }
     }
     Ok(strings)
-}
-
-fn json_map(map: &serde_json::Map<String, serde_json::Value>) -> Value {
-    map.iter()
-        .map(|(name, value)| (name.clone(), json_value(value)))
-        .collect()
-}
-
-/// Converts a JSON value into a template value.
-///
-/// `Value::from_serialize` can't do this, because `serde_json` serializes a number as a map when
-/// its `arbitrary_precision` feature is on, as it is here.
-pub fn json_value(value: &serde_json::Value) -> Value {
-    match value {
-        serde_json::Value::Null => Value::from(()),
-        serde_json::Value::Bool(value) => Value::from(*value),
-        serde_json::Value::String(value) => Value::from(value.clone()),
-        serde_json::Value::Array(values) => values.iter().map(json_value).collect(),
-        serde_json::Value::Object(map) => json_map(map),
-        serde_json::Value::Number(number) => {
-            if let Some(value) = number.as_i64() {
-                Value::from(value)
-            } else if let Some(value) = number.as_u64() {
-                Value::from(value)
-            } else if let Some(value) = number.as_f64().filter(|value| value.is_finite()) {
-                Value::from(value)
-            } else {
-                Value::from(number.to_string())
-            }
-        }
-    }
 }
 
 fn load(finder: &Weak<ViewFinder>, extension: &str, name: &str) -> Result<Option<String>, minijinja::Error> {

@@ -64,6 +64,11 @@ path = "tests/future_depth.rs"
 required-features = ["database-sqlite"]
 
 [[test]]
+name = "relation_cycles"
+path = "tests/relation_cycles.rs"
+required-features = ["database-sqlite"]
+
+[[test]]
 name = "model_users"
 path = "tests/model_users.rs"
 required-features = ["database-sqlite"]
@@ -210,7 +215,7 @@ libc.workspace = true
 members = ["crates/*", "macros/*"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -221,28 +226,28 @@ documentation = "https://docs.rs/laravel-rust"
 readme = "README.md"
 
 [workspace.dependencies]
-laravel_feature = { package = "laravel-rust-feature", path = "crates/feature", version = "=0.1.3", default-features = false }
-laravel_schedule = { package = "laravel-rust-schedule", path = "crates/schedule", version = "=0.1.3", default-features = false }
-laravel_workflow = { package = "laravel-rust-workflow", path = "crates/workflow", version = "=0.1.3", default-features = false }
-laravel_notifications = { package = "laravel-rust-notifications", path = "crates/notifications", version = "=0.1.3", default-features = false }
-laravel_events = { package = "laravel-rust-events", path = "crates/events", version = "=0.1.3", default-features = false }
-laravel_queue = { package = "laravel-rust-queue", path = "crates/queue", version = "=0.1.3", default-features = false }
-laravel_http = { package = "laravel-rust-http", path = "crates/http", version = "=0.1.3", default-features = false }
-laravel_client = { package = "laravel-rust-client", path = "crates/client", version = "=0.1.3", default-features = false }
-laravel_cache = { package = "laravel-rust-cache", path = "crates/cache", version = "=0.1.3", default-features = false }
-laravel_search = { package = "laravel-rust-search", path = "crates/search", version = "=0.1.3", default-features = false }
-laravel_reverb = { package = "laravel-rust-reverb", path = "crates/reverb", version = "=0.1.3", default-features = false }
-laravel_redis = { package = "laravel-rust-redis", path = "crates/redis", version = "=0.1.3", default-features = false }
-laravel_database = { package = "laravel-rust-database", path = "crates/database", version = "=0.1.3", default-features = false }
-laravel_console = { package = "laravel-rust-console", path = "crates/console", version = "=0.1.3", default-features = false }
-laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.1.3", default-features = false }
-laravel-rust-macro-support = { path = "macros/support", version = "=0.1.3" }
-laravel-rust-macros = { path = "macros/core", version = "=0.1.3" }
-laravel-rust-database-macros = { path = "macros/database", version = "=0.1.3" }
-laravel-rust-model-macros = { path = "macros/model", version = "=0.1.3" }
-laravel-rust-http-macros = { path = "macros/http", version = "=0.1.3" }
-laravel-rust-validation-macros = { path = "macros/validation", version = "=0.1.3" }
-laravel-rust-queue-macros = { path = "macros/queue", version = "=0.1.3" }
+laravel_feature = { package = "laravel-rust-feature", path = "crates/feature", version = "=0.2.0", default-features = false }
+laravel_schedule = { package = "laravel-rust-schedule", path = "crates/schedule", version = "=0.2.0", default-features = false }
+laravel_workflow = { package = "laravel-rust-workflow", path = "crates/workflow", version = "=0.2.0", default-features = false }
+laravel_notifications = { package = "laravel-rust-notifications", path = "crates/notifications", version = "=0.2.0", default-features = false }
+laravel_events = { package = "laravel-rust-events", path = "crates/events", version = "=0.2.0", default-features = false }
+laravel_queue = { package = "laravel-rust-queue", path = "crates/queue", version = "=0.2.0", default-features = false }
+laravel_http = { package = "laravel-rust-http", path = "crates/http", version = "=0.2.0", default-features = false }
+laravel_client = { package = "laravel-rust-client", path = "crates/client", version = "=0.2.0", default-features = false }
+laravel_cache = { package = "laravel-rust-cache", path = "crates/cache", version = "=0.2.0", default-features = false }
+laravel_search = { package = "laravel-rust-search", path = "crates/search", version = "=0.2.0", default-features = false }
+laravel_reverb = { package = "laravel-rust-reverb", path = "crates/reverb", version = "=0.2.0", default-features = false }
+laravel_redis = { package = "laravel-rust-redis", path = "crates/redis", version = "=0.2.0", default-features = false }
+laravel_database = { package = "laravel-rust-database", path = "crates/database", version = "=0.2.0", default-features = false }
+laravel_console = { package = "laravel-rust-console", path = "crates/console", version = "=0.2.0", default-features = false }
+laravel_core = { package = "laravel-rust-core", path = "crates/core", version = "=0.2.0", default-features = false }
+laravel-rust-macro-support = { path = "macros/support", version = "=0.2.0" }
+laravel-rust-macros = { path = "macros/core", version = "=0.2.0" }
+laravel-rust-database-macros = { path = "macros/database", version = "=0.2.0" }
+laravel-rust-model-macros = { path = "macros/model", version = "=0.2.0" }
+laravel-rust-http-macros = { path = "macros/http", version = "=0.2.0" }
+laravel-rust-validation-macros = { path = "macros/validation", version = "=0.2.0" }
+laravel-rust-queue-macros = { path = "macros/queue", version = "=0.2.0" }
 
 aes = "0.9"
 aes-gcm = "0.11"
@@ -282,7 +287,7 @@ http-body = "1"
 http-body-util = "0.1"
 idna = "1"
 indexmap = { version = "2", features = ["serde"] }
-inertia-laravel-rust = { version = "0.1.1", default-features = false }
+inertia-laravel-rust = { version = "0.1.2", default-features = false }
 infer = "0.19"
 inventory = "0.3"
 ipnet = "2"
@@ -296,7 +301,7 @@ matchit = "=0.8.4"
 md-5 = "0.11"
 mime_guess = "2"
 minijinja = { version = "2", features = ["loader", "json", "urlencode", "loop_controls", "preserve_order"] }
-multer = "3"
+multer = "=4.0.0-rc.1"
 num-bigint = "0.5"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 # The exporter sends from the batch processor's own thread, so it needs the blocking client.
@@ -312,14 +317,14 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rstest = { version = "0.26", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_urlencoded = "0.7"
 sha1 = "0.11"
 sha2 = "0.11"
 shlex = "2"
 signal-hook = { version = "0.3.18", default-features = false }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "time", "bigdecimal", "uuid", "json"] }
-sqlx-core = { version = "0.9", default-features = false }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "time", "bigdecimal", "uuid", "json"] }
+sqlx-core = { version = "0.9.1", default-features = false }
 subtle = "2"
 syn = { version = "2", default-features = false, features = ["derive", "full", "parsing", "proc-macro", "printing", "visit-mut"] }
 sync_wrapper = "1"

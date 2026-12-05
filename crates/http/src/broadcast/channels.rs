@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use crate::Result;
 use crate::config::broadcasting::ConnectionConfig;
 use crate::http::Request;
-use crate::routing::CurrentRoute;
 
 /// A presence channel subscriber's identity: an ID, plus information that the channel's other
 /// subscribers see. A [`Channels::presence`] handler returns it.
@@ -265,11 +264,13 @@ impl Channels {
         };
         let socket = socket.to_owned();
         let wire = wire.to_owned();
-        let mut raw = request.into_http();
-        raw.extensions_mut()
-            .get_mut::<CurrentRoute>()
+        let mut current = request
+            .current_route()
             .expect("channels run as a route's handler")
-            .params = captures;
+            .clone();
+        current.params = captures;
+        let mut raw = request.into_http();
+        raw.extensions_mut().insert(current);
         let member = match (route.authorize)(raw).await {
             Ok(member) => member,
             Err(response) => return Ok(response),

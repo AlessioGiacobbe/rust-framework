@@ -46,15 +46,11 @@ pub struct Rule {
 /// `Rule::required_if("delivery", "ship")`. Booleans, numbers, strings, JSON values, lists, and
 /// `Option`s convert into it.
 #[derive(Clone, Debug)]
-pub struct RuleValue(Value);
+pub struct RuleValue(InputValue);
 
 impl RuleValue {
-    pub(super) fn into_json(self) -> Value {
-        self.0
-    }
-
     fn into_input(value: impl Into<Self>) -> InputValue {
-        InputValue::from(value.into().0)
+        value.into().0
     }
 }
 
@@ -62,16 +58,34 @@ macro_rules! rule_values {
     ($($type:ty),+ $(,)?) => { $(
         impl From<$type> for RuleValue {
             fn from(value: $type) -> Self {
-                Self(value.into())
+                Self(InputValue::from(Value::from(value)))
             }
         }
     )+ };
 }
 
 rule_values!(
-    (), bool, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64,
+    (), bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64,
     String, Value, serde_json::Number, serde_json::Map<String, Value>,
 );
+
+impl From<i128> for RuleValue {
+    fn from(value: i128) -> Self {
+        Self(InputValue::Number(crate::http::input::InputNumber::from(value)))
+    }
+}
+
+impl From<u128> for RuleValue {
+    fn from(value: u128) -> Self {
+        Self(InputValue::Number(crate::http::input::InputNumber::from(value)))
+    }
+}
+
+impl From<InputValue> for RuleValue {
+    fn from(value: InputValue) -> Self {
+        Self(value)
+    }
+}
 
 impl<T: Clone + Into<RuleValue>> From<&T> for RuleValue {
     fn from(value: &T) -> Self {
@@ -81,31 +95,35 @@ impl<T: Clone + Into<RuleValue>> From<&T> for RuleValue {
 
 impl From<&str> for RuleValue {
     fn from(value: &str) -> Self {
-        Self(value.into())
+        Self(InputValue::from(value))
     }
 }
 
 impl From<Cow<'_, str>> for RuleValue {
     fn from(value: Cow<'_, str>) -> Self {
-        Self(value.into())
+        Self(InputValue::String(value.into_owned()))
     }
 }
 
 impl<T: Into<RuleValue>> From<Vec<T>> for RuleValue {
     fn from(values: Vec<T>) -> Self {
-        Self(Value::Array(values.into_iter().map(|value| value.into().0).collect()))
+        Self(InputValue::Array(
+            values.into_iter().map(|value| value.into().0).collect(),
+        ))
     }
 }
 
 impl<T: Into<RuleValue>, const N: usize> From<[T; N]> for RuleValue {
     fn from(values: [T; N]) -> Self {
-        Self(Value::Array(values.into_iter().map(|value| value.into().0).collect()))
+        Self(InputValue::Array(
+            values.into_iter().map(|value| value.into().0).collect(),
+        ))
     }
 }
 
 impl<T: Clone + Into<RuleValue>> From<&[T]> for RuleValue {
     fn from(values: &[T]) -> Self {
-        Self(Value::Array(
+        Self(InputValue::Array(
             values.iter().map(|value| RuleValue::from(value).0).collect(),
         ))
     }
@@ -113,7 +131,7 @@ impl<T: Clone + Into<RuleValue>> From<&[T]> for RuleValue {
 
 impl<T: Into<RuleValue>> From<Option<T>> for RuleValue {
     fn from(value: Option<T>) -> Self {
-        Self(value.map_or(Value::Null, |value| value.into().0))
+        Self(value.map_or(InputValue::Null, |value| value.into().0))
     }
 }
 
@@ -130,16 +148,16 @@ enum Kind {
     Accepted,
     Declined,
     Prohibits(Vec<String>),
-    RequiredIf(String, Value),
-    AcceptedIf(String, Value),
-    DeclinedIf(String, Value),
-    PresentIf(String, Value),
-    MissingIf(String, Value),
-    ProhibitedIf(String, Value),
-    RequiredUnless(String, Value),
-    PresentUnless(String, Value),
-    MissingUnless(String, Value),
-    ProhibitedUnless(String, Value),
+    RequiredIf(String, InputValue),
+    AcceptedIf(String, InputValue),
+    DeclinedIf(String, InputValue),
+    PresentIf(String, InputValue),
+    MissingIf(String, InputValue),
+    ProhibitedIf(String, InputValue),
+    RequiredUnless(String, InputValue),
+    PresentUnless(String, InputValue),
+    MissingUnless(String, InputValue),
+    ProhibitedUnless(String, InputValue),
     RequiredIfAccepted(String),
     RequiredIfDeclined(String),
     ProhibitedIfAccepted(String),

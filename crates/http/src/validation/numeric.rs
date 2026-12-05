@@ -6,7 +6,7 @@ use num_bigint::BigUint;
 
 use super::Field;
 use super::messages::{Message, display_value};
-use crate::http::input::InputValue;
+use crate::http::input::{InputNumber, InputValue};
 
 /// A bound or divisor for the numeric rules, converted from a Rust integer or float.
 ///
@@ -222,11 +222,11 @@ fn parse_exponent(text: &str) -> Option<i64> {
     text.parse::<i64>().ok()
 }
 
-pub(super) fn same_number(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+pub(super) fn same_number(left: &InputNumber, right: &InputNumber) -> bool {
     if left.is_f64() != right.is_f64() {
         return false;
     }
-    match (Decimal::parse(&left.to_string()), Decimal::parse(&right.to_string())) {
+    match (Decimal::parse(left.as_str()), Decimal::parse(right.as_str())) {
         (Some(left), Some(right)) => left == right,
         _ => left == right,
     }

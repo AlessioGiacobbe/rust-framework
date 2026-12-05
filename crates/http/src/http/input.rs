@@ -2,6 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::upload::UploadedFile;
@@ -9,6 +10,109 @@ use crate::error::Error;
 
 /// A map of submitted request fields to their [`InputValue`]s, preserving insertion order.
 pub type InputObject = IndexMap<String, InputValue>;
+
+/// A JSON number submitted in request input, preserving its exact numeric text.
+#[derive(Clone)]
+pub struct InputNumber(Box<serde_json::value::RawValue>);
+
+impl InputNumber {
+    pub(crate) fn from_f64(value: f64) -> Option<Self> {
+        serde_json::Number::from_f64(value).map(Self::from)
+    }
+
+    /// Returns the exact JSON text of this number, such as `12.00` or `1e400`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
+
+    /// Returns this number as an `i64` if it is an integer in range.
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        self.0.get().parse().ok()
+    }
+
+    /// Returns this number as a `u64` if it is an integer in range.
+    #[must_use]
+    pub fn as_u64(&self) -> Option<u64> {
+        self.0.get().parse().ok()
+    }
+
+    pub(crate) fn as_i128(&self) -> Option<i128> {
+        self.0.get().parse().ok()
+    }
+
+    pub(crate) fn as_u128(&self) -> Option<u128> {
+        self.0.get().parse().ok()
+    }
+
+    /// Returns this number as a finite `f64`, or `None` if it overflows.
+    #[must_use]
+    pub fn as_f64(&self) -> Option<f64> {
+        self.0.get().parse::<f64>().ok().filter(|float| float.is_finite())
+    }
+
+    /// Whether this number is written with a decimal point or exponent and fits in a finite `f64`.
+    pub(crate) fn is_f64(&self) -> bool {
+        self.0.get().bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E')) && self.as_f64().is_some()
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        serde_json::from_str(self.0.get()).map_or_else(|_| Value::String(self.0.get().to_owned()), Value::Number)
+    }
+}
+
+impl fmt::Debug for InputNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("InputNumber").field(&self.0.get()).finish()
+    }
+}
+
+impl fmt::Display for InputNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.get())
+    }
+}
+
+impl PartialEq for InputNumber {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.get() == other.0.get()
+    }
+}
+
+impl Eq for InputNumber {}
+
+impl Serialize for InputNumber {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl From<serde_json::Number> for InputNumber {
+    fn from(number: serde_json::Number) -> Self {
+        Self(
+            serde_json::value::RawValue::from_string(number.to_string())
+                .expect("serde_json::Number formats as a valid JSON number"),
+        )
+    }
+}
+
+macro_rules! from_int_input_number {
+    ($($kind:ty),+ $(,)?) => {
+        $(
+            impl From<$kind> for InputNumber {
+                fn from(value: $kind) -> Self {
+                    Self(
+                        serde_json::value::RawValue::from_string(value.to_string())
+                            .expect("integers format as valid JSON numbers"),
+                    )
+                }
+            }
+        )+
+    };
+}
+
+from_int_input_number!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
 
 /// A submitted request value: a JSON or form value, or an [`UploadedFile`].
 ///
@@ -42,7 +146,7 @@ pub enum InputValue {
     /// A JSON boolean.
     Bool(bool),
     /// A JSON number.
-    Number(serde_json::Number),
+    Number(InputNumber),
     /// A text value from a query parameter, form field, or JSON string.
     String(String),
     /// A file uploaded with a `multipart/form-data` request.
@@ -107,7 +211,7 @@ impl InputValue {
 
     /// Returns the number if this value is [`InputValue::Number`].
     #[must_use]
-    pub const fn as_number(&self) -> Option<&serde_json::Number> {
+    pub const fn as_number(&self) -> Option<&InputNumber> {
         match self {
             Self::Number(number) => Some(number),
             _ => None,
@@ -162,7 +266,7 @@ impl InputValue {
         match self {
             Self::Null => Some(Value::Null),
             Self::Bool(value) => Some(Value::Bool(*value)),
-            Self::Number(number) => Some(Value::Number(number.clone())),
+            Self::Number(number) => Some(number.to_json()),
             Self::String(text) => Some(Value::String(text.clone())),
             Self::File(_) => None,
             Self::Array(items) => {
@@ -203,7 +307,7 @@ impl From<Value> for InputValue {
         match value {
             Value::Null => Self::Null,
             Value::Bool(value) => Self::Bool(value),
-            Value::Number(number) => Self::Number(number),
+            Value::Number(number) => Self::Number(InputNumber::from(number)),
             Value::String(text) => Self::String(text),
             Value::Array(items) => Self::Array(items.into_iter().map(Self::from).collect()),
             Value::Object(object) => Self::Object(from_json_map(object)),
@@ -239,6 +343,324 @@ pub(crate) fn from_json_map(map: Map<String, Value>) -> InputObject {
     map.into_iter()
         .map(|(key, value)| (key, InputValue::from(value)))
         .collect()
+}
+
+/// Maximum JSON nesting depth accepted when parsing request bodies, matching `serde_json`'s
+/// default recursion limit.
+const MAX_JSON_DEPTH: usize = 128;
+
+/// Parses a validated raw JSON value into an [`InputValue`] in a single `O(N)` pass, preserving
+/// exact number text and enforcing [`MAX_JSON_DEPTH`] and an optional cumulative key-byte budget.
+/// Returns the parsed value along with the cumulative key bytes counted across all keys and array
+/// indexes (each counted with its parent prefix).
+pub(crate) fn from_raw_json(
+    raw: &serde_json::value::RawValue,
+    max_key_bytes: Option<usize>,
+) -> Result<(InputValue, usize), Error> {
+    enum ParseError {
+        TooLarge(usize),
+        Invalid(serde_json::Error),
+    }
+
+    impl From<serde_json::Error> for ParseError {
+        fn from(error: serde_json::Error) -> Self {
+            Self::Invalid(error)
+        }
+    }
+
+    struct Cursor<'a> {
+        src: &'a str,
+        pos: usize,
+        depth: usize,
+        prefix: usize,
+        key_bytes: usize,
+        max_key_bytes: Option<usize>,
+    }
+
+    impl<'a> Cursor<'a> {
+        /// Counts a key of `len` bytes under the current prefix, then makes the key and a dot the
+        /// prefix of the keys in its value. Returns the prefix to restore after the value.
+        fn enter(&mut self, len: usize) -> Result<usize, ParseError> {
+            self.key_bytes = self.key_bytes.saturating_add(self.prefix.saturating_add(len));
+            if let Some(limit) = self.max_key_bytes
+                && self.key_bytes > limit
+            {
+                return Err(ParseError::TooLarge(limit));
+            }
+            let parent = self.prefix;
+            self.prefix = self.prefix.saturating_add(len).saturating_add(1);
+            Ok(parent)
+        }
+
+        fn skip_ws(&mut self) {
+            let bytes = self.src.as_bytes();
+            while let Some(&byte) = bytes.get(self.pos) {
+                if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.src.as_bytes().get(self.pos).copied()
+        }
+
+        fn parse_value(&mut self) -> Result<InputValue, ParseError> {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'n') => {
+                    self.pos += 4;
+                    Ok(InputValue::Null)
+                }
+                Some(b't') => {
+                    self.pos += 4;
+                    Ok(InputValue::Bool(true))
+                }
+                Some(b'f') => {
+                    self.pos += 5;
+                    Ok(InputValue::Bool(false))
+                }
+                Some(b'"') => Ok(InputValue::String(self.parse_string()?)),
+                Some(b'-' | b'0'..=b'9') => Ok(InputValue::Number(self.parse_number()?)),
+                Some(b'[') => self.parse_array(),
+                Some(b'{') => self.parse_object(),
+                _ => Err(ParseError::Invalid(serde::de::Error::custom("expected value"))),
+            }
+        }
+
+        fn parse_string(&mut self) -> serde_json::Result<String> {
+            let start = self.pos;
+            self.pos += 1;
+            let bytes = self.src.as_bytes();
+            let mut escaped = false;
+            let mut has_escape = false;
+            while let Some(&byte) = bytes.get(self.pos) {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                    has_escape = true;
+                } else if byte == b'"' {
+                    let end = self.pos;
+                    self.pos += 1;
+                    if !has_escape {
+                        return Ok(self.src[start + 1..end].to_owned());
+                    }
+                    return serde_json::from_str(&self.src[start..self.pos]);
+                }
+                self.pos += 1;
+            }
+            Err(serde::de::Error::custom("EOF while parsing a string"))
+        }
+
+        fn parse_number(&mut self) -> serde_json::Result<InputNumber> {
+            let start = self.pos;
+            let bytes = self.src.as_bytes();
+            while let Some(&byte) = bytes.get(self.pos) {
+                if matches!(byte, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let raw = serde_json::value::RawValue::from_string(self.src[start..self.pos].to_owned())?;
+            Ok(InputNumber(raw))
+        }
+
+        fn parse_array(&mut self) -> Result<InputValue, ParseError> {
+            if self.depth >= MAX_JSON_DEPTH {
+                return Err(ParseError::Invalid(serde::de::Error::custom(
+                    "recursion limit exceeded",
+                )));
+            }
+            self.depth += 1;
+            self.pos += 1;
+            self.skip_ws();
+            let mut items = Vec::new();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                self.depth -= 1;
+                return Ok(InputValue::Array(items));
+            }
+            loop {
+                let index = items.len();
+                let parent = self.enter(index.checked_ilog10().map_or(1, |digits| digits as usize + 1))?;
+                items.push(self.parse_value()?);
+                self.prefix = parent;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        return Ok(InputValue::Array(items));
+                    }
+                    _ => return Err(ParseError::Invalid(serde::de::Error::custom("expected `,` or `]`"))),
+                }
+            }
+        }
+
+        fn parse_object(&mut self) -> Result<InputValue, ParseError> {
+            if self.depth >= MAX_JSON_DEPTH {
+                return Err(ParseError::Invalid(serde::de::Error::custom(
+                    "recursion limit exceeded",
+                )));
+            }
+            self.depth += 1;
+            self.pos += 1;
+            self.skip_ws();
+            let mut map = InputObject::new();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                self.depth -= 1;
+                return Ok(InputValue::Object(map));
+            }
+            loop {
+                self.skip_ws();
+                if self.peek() != Some(b'"') {
+                    return Err(ParseError::Invalid(serde::de::Error::custom(
+                        "expected object key string",
+                    )));
+                }
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(ParseError::Invalid(serde::de::Error::custom("expected `:`")));
+                }
+                self.pos += 1;
+                let parent = self.enter(key.len())?;
+                let value = self.parse_value()?;
+                self.prefix = parent;
+                map.insert(key, value);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        return Ok(InputValue::Object(map));
+                    }
+                    _ => return Err(ParseError::Invalid(serde::de::Error::custom("expected `,` or `}`"))),
+                }
+            }
+        }
+    }
+
+    fn parse(cursor: &mut Cursor<'_>) -> Result<InputValue, ParseError> {
+        let value = cursor.parse_value()?;
+        cursor.skip_ws();
+        if cursor.pos != cursor.src.len() {
+            return Err(ParseError::Invalid(serde::de::Error::custom("trailing characters")));
+        }
+        Ok(value)
+    }
+
+    let mut cursor = Cursor {
+        src: raw.get(),
+        pos: 0,
+        depth: 0,
+        prefix: 0,
+        key_bytes: 0,
+        max_key_bytes,
+    };
+    parse(&mut cursor)
+        .map(|value| (value, cursor.key_bytes))
+        .map_err(|error| match error {
+            ParseError::TooLarge(limit) => crate::http::middleware::limits::json_keys_too_large(limit),
+            ParseError::Invalid(error) => invalid_json(&error),
+        })
+}
+
+/// The `400` for a request body that isn't valid JSON.
+pub(crate) fn invalid_json(error: &dyn fmt::Display) -> Error {
+    crate::abort_with(http::StatusCode::BAD_REQUEST, format!("Invalid JSON body: {error}"))
+}
+
+/// Clones this input value without any [`InputValue::File`] entries, preserving exact number text.
+/// Returns `None` for a file or for a non-empty list or object whose entries are all files.
+pub(crate) fn without_files_value(value: &InputValue) -> Option<InputValue> {
+    match value {
+        InputValue::Null => Some(InputValue::Null),
+        InputValue::Bool(value) => Some(InputValue::Bool(*value)),
+        InputValue::Number(number) => Some(InputValue::Number(number.clone())),
+        InputValue::String(text) => Some(InputValue::String(text.clone())),
+        InputValue::File(_) => None,
+        InputValue::Array(items) => {
+            if items.is_empty() {
+                return Some(InputValue::Array(Vec::new()));
+            }
+            let values: Vec<InputValue> = items.iter().filter_map(without_files_value).collect();
+            (!values.is_empty()).then_some(InputValue::Array(values))
+        }
+        InputValue::Object(object) => {
+            if object.is_empty() {
+                return Some(InputValue::Object(InputObject::new()));
+            }
+            let values = without_files(object);
+            (!values.is_empty()).then_some(InputValue::Object(values))
+        }
+    }
+}
+
+pub(crate) fn without_files(object: &InputObject) -> InputObject {
+    object
+        .iter()
+        .filter_map(|(key, value)| without_files_value(value).map(|value| (key.clone(), value)))
+        .collect()
+}
+
+struct RawJsonInput<'a>(&'a InputValue);
+
+impl Serialize for RawJsonInput<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error as _, SerializeMap, SerializeSeq};
+
+        match self.0 {
+            InputValue::Null => serializer.serialize_unit(),
+            InputValue::Bool(value) => serializer.serialize_bool(*value),
+            InputValue::Number(number) => number.serialize(serializer),
+            InputValue::String(text) => serializer.serialize_str(text),
+            InputValue::File(_) => Err(S::Error::custom("uploaded files cannot be serialized as JSON")),
+            InputValue::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&RawJsonInput(item))?;
+                }
+                seq.end()
+            }
+            InputValue::Object(object) => {
+                let mut map = serializer.serialize_map(Some(object.len()))?;
+                for (key, value) in object {
+                    map.serialize_entry(key, &RawJsonInput(value))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+pub(crate) fn to_raw_json_string(value: &InputValue) -> Option<String> {
+    serde_json::to_string(&RawJsonInput(value)).ok()
+}
+
+pub(crate) fn object_to_raw_json_string(object: &InputObject) -> Option<String> {
+    struct RawJsonObject<'a>(&'a InputObject);
+
+    impl Serialize for RawJsonObject<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+
+            let mut map = serializer.serialize_map(Some(self.0.len()))?;
+            for (key, value) in self.0 {
+                map.serialize_entry(key, &RawJsonInput(value))?;
+            }
+            map.end()
+        }
+    }
+
+    serde_json::to_string(&RawJsonObject(object)).ok()
 }
 
 pub(crate) fn to_json_map(object: &InputObject) -> Map<String, Value> {
@@ -417,6 +839,7 @@ fn sync_json_value(target: &mut InputValue, updated: Value) {
             kept.extend(next.map(InputValue::from));
             *items = kept;
         }
+        (InputValue::Number(number), updated) if number.to_json() == updated => {}
         (target, updated) if !target.is_file() => *target = InputValue::from(updated),
         _ => {}
     }
@@ -441,7 +864,7 @@ fn preserve_files(value: &mut InputValue) -> bool {
 /// old input.
 pub(crate) const PASSWORD_FIELDS: [&str; 3] = ["password", "password_confirmation", "current_password"];
 
-type Transform = Arc<dyn Fn(&mut Map<String, Value>) + Send + Sync>;
+pub(crate) type Transform = Arc<dyn Fn(&mut Map<String, Value>) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct Transforms(Vec<Transform>);
@@ -459,6 +882,15 @@ impl Transforms {
         for transform in &self.0 {
             transform(input);
         }
+    }
+
+    pub(crate) fn apply_input(&self, input: &mut InputObject) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut json = to_json_map(input);
+        self.apply(&mut json);
+        sync_json_object(input, json);
     }
 }
 
@@ -737,5 +1169,59 @@ mod tests {
         forget(&mut input, "cards.5.cvc");
 
         assert_eq!(Value::Object(input), json!({ "cards": [null, {}] }));
+    }
+
+    #[test]
+    fn from_raw_json_preserves_numbers_escapes_and_enforces_depth_in_linear_time() {
+        let json = r#"{
+            "plain": "hello",
+            "escaped": "line1\n\u0024ok",
+            "exact": 12345678901234567890.1234567890,
+            "trailing": 12.00,
+            "nested": [true, false, null, -0, 1e400]
+        }"#;
+        let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
+        let (parsed, _) = from_raw_json(raw, None).unwrap();
+        assert_eq!(parsed.get("plain").and_then(InputValue::as_str), Some("hello"));
+        assert_eq!(parsed.get("escaped").and_then(InputValue::as_str), Some("line1\n$ok"));
+        assert_eq!(
+            parsed
+                .get("exact")
+                .and_then(InputValue::as_number)
+                .map(InputNumber::as_str),
+            Some("12345678901234567890.1234567890")
+        );
+        assert_eq!(
+            parsed
+                .get("trailing")
+                .and_then(InputValue::as_number)
+                .map(InputNumber::as_str),
+            Some("12.00")
+        );
+        let nested = parsed.get("nested").and_then(InputValue::as_array).unwrap();
+        assert_eq!(nested[3].as_number().map(InputNumber::as_str), Some("-0"));
+        assert_eq!(nested[4].as_number().map(InputNumber::as_str), Some("1e400"));
+
+        let ok_depth = format!("{}{}", "[".repeat(MAX_JSON_DEPTH), "]".repeat(MAX_JSON_DEPTH));
+        let ok_raw: &serde_json::value::RawValue = serde_json::from_str(&ok_depth).unwrap();
+        assert!(from_raw_json(ok_raw, None).is_ok());
+
+        let too_deep = format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
+        let too_deep_raw: &serde_json::value::RawValue = serde_json::from_str(&too_deep).unwrap();
+        let err = from_raw_json(too_deep_raw, Some(1024 * 1024)).unwrap_err();
+        assert_eq!(err.status(), http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn from_raw_json_counts_nested_key_bytes_and_restores_sibling_prefixes() {
+        let json = r#"{"outer":{"inner":[10,20]},"sibling":[0,0,0]}"#;
+        // outer (5) + outer.inner (11) + outer.inner.0 (13) + outer.inner.1 (13)
+        // + sibling (7) + sibling.0 (9) + sibling.1 (9) + sibling.2 (9) = 76
+        let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
+        let (_, key_bytes) = from_raw_json(raw, Some(76)).unwrap();
+        assert_eq!(key_bytes, 76);
+
+        let err = from_raw_json(raw, Some(75)).unwrap_err();
+        assert_eq!(err.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

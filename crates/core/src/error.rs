@@ -536,14 +536,20 @@ pub(crate) fn wants_trace() -> bool {
 }
 
 /// A source file's path for an error's location. A dependency's path starts at its crate's
-/// directory, or a git dependency's at its checkout, not in the Cargo home that built it.
+/// directory, or a git dependency's at its checkout, not in the Cargo home that built it. On
+/// Windows, the compiler separates the Cargo home's directories with `\`.
 #[doc(hidden)]
 pub fn source_path(file: &str) -> &str {
-    if let Some((_, path)) = file.split_once("/registry/src/") {
-        return path.split_once('/').map_or(path, |(_, crate_path)| crate_path);
+    let after = move |unix: &str, windows: &str| {
+        file.split_once(unix)
+            .or_else(|| file.split_once(windows))
+            .map(|(_, path)| path)
+    };
+    if let Some(path) = after("/registry/src/", r"\registry\src\") {
+        return path.split_once(['/', '\\']).map_or(path, |(_, crate_path)| crate_path);
     }
 
-    file.split_once("/git/checkouts/").map_or(file, |(_, path)| path)
+    after("/git/checkouts/", r"\git\checkouts\").unwrap_or(file)
 }
 
 /// A caller location as `file:line:column`, with the file's [`source_path`].
@@ -953,16 +959,31 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_registry_dependency_path_starts_at_the_crate() {
+        assert_eq!(
+            source_path(
+                r"C:\Users\taylor\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\laravel-rust-queue-0.1.6\src\queue\database.rs"
+            ),
+            r"laravel-rust-queue-0.1.6\src\queue\database.rs"
+        );
+    }
+
+    #[test]
     fn a_git_dependency_path_starts_at_the_checkout() {
         assert_eq!(
             source_path("/home/taylor/.cargo/git/checkouts/sqlx-5a1b2c3d4e5f6a7b/f00ba12/sqlx-core/src/pool.rs"),
             "sqlx-5a1b2c3d4e5f6a7b/f00ba12/sqlx-core/src/pool.rs"
+        );
+        assert_eq!(
+            source_path(r"C:\Users\taylor\.cargo\git\checkouts\sqlx-5a1b2c3d4e5f6a7b\f00ba12\sqlx-core\src\pool.rs"),
+            r"sqlx-5a1b2c3d4e5f6a7b\f00ba12\sqlx-core\src\pool.rs"
         );
     }
 
     #[test]
     fn an_application_path_is_unchanged() {
         assert_eq!(source_path("src/console/mod.rs"), "src/console/mod.rs");
+        assert_eq!(source_path(r"src\console\mod.rs"), r"src\console\mod.rs");
     }
 
     #[test]

@@ -191,7 +191,7 @@ fn column_types_compile_for_postgres() {
     assert_eq!(
         sql(&postgres().schema().create("types", types)),
         [
-            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) without time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" char(26) not null, "y" varchar(45) not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
+            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) without time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" varchar(26) not null, "y" varchar(45) not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
             r#"create index "types_taggable_type_taggable_id_index" on "types" ("taggable_type", "taggable_id")"#,
         ]
     );
@@ -1302,6 +1302,41 @@ async fn sqlite_rebuilds_keep_views_sequences_and_keys() -> laravel::Result<()> 
     Ok(())
 }
 
+/// SQLite keeps a table's definition as it was written, comments included.
+#[tokio::test]
+async fn sqlite_rebuilds_tables_whose_definitions_have_comments() -> laravel::Result<()> {
+    let db = sqlite();
+    db.query(
+        "create table notes (\n  id integer primary key, -- the key, (always set)\n  \
+         body text /* the note, if any */ -- the last column\n)",
+    )
+    .statement()
+    .await?;
+    db.table("notes").insert(values! { id: 1, body: "Hi" }).await?;
+
+    db.schema()
+        .alter("notes", |table| {
+            table.string("body").nullable().change();
+            table.integer("votes").default(0);
+            table.check("notes_votes_check", col("votes").ge(0));
+        })
+        .await?;
+
+    let columns: Vec<(String, bool)> = db
+        .schema()
+        .columns("notes")
+        .await?
+        .into_iter()
+        .skip(1)
+        .map(|column| (column.name, column.nullable))
+        .collect();
+    assert_eq!(columns, [("body".to_owned(), true), ("votes".to_owned(), false)]);
+    assert_eq!(db.table("notes").value::<String>("body").await?.as_deref(), Some("Hi"));
+    assert!(db.table("notes").insert(values! { votes: -1 }).await.is_err());
+
+    Ok(())
+}
+
 /// Each SQLite connection caches the schema. A connection that last read it before another
 /// connection changed a table still finds the columns that change added.
 #[tokio::test]
@@ -1406,6 +1441,54 @@ async fn vector_columns_run_on_postgres_with_pgvector() -> laravel::Result<()> {
     Ok(())
 }
 
+/// A `Ulid` binds as text. PostgreSQL compares a `char(26)` column with text as text, which no
+/// index on the column serves, so a lookup by ULID would read the whole table. A `varchar(26)`
+/// column compares with text as itself and uses its index.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn ulid_lookups_use_the_columns_index_on_postgres() -> laravel::Result<()> {
+    let db = connect(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    db.schema().drop_if_exists("sb_ulids").await?;
+    db.schema()
+        .create("sb_ulids", |table| {
+            table.ulid("id").primary();
+            table.ulid("code").unique();
+        })
+        .await?;
+    let id: ulid::Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?;
+    db.table("sb_ulids").insert(values! { id: id, code: id }).await?;
+    assert_eq!(
+        db.table("sb_ulids")
+            .filter(col("id").eq(id))
+            .value::<ulid::Ulid>("code")
+            .await?,
+        Some(id)
+    );
+
+    // With sequential scans off, the table's size doesn't decide the plan: an index the condition
+    // can use shows as an index condition, and one it can't as a filter.
+    let plans = db
+        .transaction(async |tx| {
+            tx.query("SET LOCAL enable_seqscan = off").statement().await?;
+            let by_key = db::query!(tx, "EXPLAIN (COSTS OFF) SELECT 1 FROM sb_ulids WHERE id = {id}")
+                .select_as::<String>()
+                .await?;
+            let by_unique = db::query!(tx, "EXPLAIN (COSTS OFF) SELECT 1 FROM sb_ulids WHERE code = {id}")
+                .select_as::<String>()
+                .await?;
+            Ok([by_key, by_unique])
+        })
+        .await?;
+    for plan in plans {
+        assert!(
+            plan.iter().any(|line| line.trim_start().starts_with("Index Cond:")),
+            "a lookup by ULID should use the column's index: {plan:#?}"
+        );
+    }
+    db.schema().drop("sb_ulids").await
+}
+
 /// Each column type reads back as its Rust type on every database. Timestamps read as both
 /// `Timestamp` and `DateTime`, whether or not the column stores a time zone.
 async fn column_values_round_trip(db: AnyConnection) -> laravel::Result<()> {
@@ -1443,6 +1526,8 @@ async fn column_values_round_trip(db: AnyConnection) -> laravel::Result<()> {
     let civil: DateTime = "2026-11-02T13:45:10".parse()?;
 
     assert_eq!(row().value::<Decimal>("price").await?, Some("19.99".parse()?));
+    row().increment("price", "0.20".parse::<Decimal>()?).await?;
+    assert_eq!(row().value::<Decimal>("price").await?, Some("20.19".parse()?));
     for column in ["starts_at", "ends_at", "created_at", "updated_at"] {
         assert_eq!(row().value::<Timestamp>(column).await?, Some(at), "{column}");
         assert_eq!(row().value::<DateTime>(column).await?, Some(civil), "{column}");

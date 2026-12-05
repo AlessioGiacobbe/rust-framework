@@ -137,14 +137,17 @@ pub fn type_label(name: &str) -> &str {
 /// How long something took, as `12.3ms` or `1.25s`, and from a minute up as its two largest whole
 /// units without a zero second unit, as `1m 5s`, `3m`, `2h 15m`, or `4d 6h`.
 pub fn elapsed(duration: std::time::Duration) -> String {
-    if duration < std::time::Duration::from_secs(1) {
-        return format!("{:.1}ms", duration.as_secs_f64() * 1000.0);
+    // Compare after rounding, so 999.96ms doesn't show as `1000.0ms` or 59.996s as `60.00s`...
+    let milliseconds = (duration.as_secs_f64() * 10_000.0).round() / 10.0;
+    if milliseconds < 1000.0 {
+        return format!("{milliseconds:.1}ms");
     }
-    if duration < std::time::Duration::from_secs(60) {
-        return format!("{:.2}s", duration.as_secs_f64());
+    let fractional_seconds = (duration.as_secs_f64() * 100.0).round() / 100.0;
+    if fractional_seconds < 60.0 {
+        return format!("{fractional_seconds:.2}s");
     }
 
-    let seconds = duration.as_secs();
+    let seconds = duration.as_secs().max(60);
     let units = [
         (seconds / 86_400, "d"),
         (seconds / 3_600 % 24, "h"),
@@ -478,6 +481,8 @@ mod tests {
             (Duration::from_millis(999), "999.0ms"),
             (Duration::from_millis(1_250), "1.25s"),
             (Duration::from_millis(59_990), "59.99s"),
+            (Duration::from_micros(999_960), "1.00s"),
+            (Duration::from_micros(59_996_000), "1m"),
             (Duration::from_secs(60), "1m"),
             (Duration::from_millis(65_900), "1m 5s"),
             (Duration::from_secs(180), "3m"),

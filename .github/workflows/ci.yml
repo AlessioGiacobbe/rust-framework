@@ -131,6 +131,7 @@ jobs:
             --test opentelemetry_exporter \
             --test tracing_policy \
             --test future_depth \
+            --test relation_cycles \
             --test model_users \
             --test feature_names \
             -- --include-ignored \

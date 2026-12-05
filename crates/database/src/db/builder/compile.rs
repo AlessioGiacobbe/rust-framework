@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use super::expr::{
     Aggregate, Arithmetic, Case, ColumnName, ColumnRef, Condition, ConditionKind, Escape, Expr, ExprKind, Function,
-    JsonKey, JsonPath, List, Operator, Order, Raw, RawPart, Search, SearchMode, Source, SourceKind, Target, Values,
-    union_alias,
+    JsonKey, JsonPath, List, Operator, Order, Raw, RawPart, Search, SearchMode, Selection, Source, SourceKind, Target,
+    Values, union_alias,
 };
 use super::{Direction, JoinKind, Lock, Select, Strength, Wait};
 use crate::Result;
@@ -69,8 +69,9 @@ pub(crate) enum Returning<'a> {
     Nothing,
     /// The integer key column. MySQL and MariaDB report it as the last insert ID instead.
     Id(&'a str),
-    /// Every column of the inserted row, on a driver that [returns inserted rows](Driver::returns_inserted_rows).
-    Row,
+    /// The inserted row, on a driver that [returns inserted rows](Driver::returns_inserted_rows): the
+    /// columns that the query selects by name, or every column when it selects anything else.
+    Row(&'a [Selection]),
 }
 
 /// `insert`, `insert_or_ignore`, and `upsert` are three states of one insert.
@@ -606,7 +607,7 @@ impl Compiler<'_> {
 
     fn operand(&mut self, expr: &Expr, operand: Operand) -> Result<()> {
         match (&expr.0, operand) {
-            (ExprKind::Value(value), Operand::Jsonb) => self.bind(Value::json(value.to_json()?)),
+            (ExprKind::Value(value), Operand::Jsonb) => self.bind(Value::Json(Some(value.to_encoded_json()?))),
             (ExprKind::Value(Value::Boolean(Some(value))), Operand::BooleanText) => {
                 self.bind(Value::Text(Some(if *value { "true" } else { "false" }.into())));
             }
@@ -904,18 +905,19 @@ impl Compiler<'_> {
     }
 
     fn json_contains(&mut self, expr: &Expr, value: &Value<'static>, group: Group) -> Result<()> {
-        let json = value.to_json()?;
         // A missing path makes containment NULL, which `not` keeps NULL. `coalesce` makes it
         // false, so the negation matches those rows, as it does on SQLite.
         match self.driver {
             Driver::Postgres => {
+                let json = value.to_encoded_json()?;
                 self.sql.push_str("coalesce(");
                 self.jsonb_at(expr, None)?;
                 self.sql.push_str(" @> ");
-                self.bind(Value::json(json));
+                self.bind(Value::Json(Some(json)));
                 self.sql.push_str(", false)");
             }
             Driver::MySql | Driver::MariaDb => {
+                let json = value.to_json_string()?;
                 self.sql.push_str("coalesce(json_contains(");
                 if column_json_path(expr).is_empty() {
                     self.json_document(expr)?;
@@ -925,12 +927,12 @@ impl Compiler<'_> {
                     self.sql.push(')');
                 }
                 self.sql.push_str(", ");
-                self.bind(Value::Text(Some(json.to_string().into())));
+                self.bind(Value::Text(Some(json.into())));
                 self.sql.push_str("), 0)");
             }
             // SQLite has no containment operator, so an array needs each of its elements.
             Driver::Sqlite => {
-                let elements = match json {
+                let elements = match value.to_json_value()? {
                     serde_json::Value::Array(elements) => elements,
                     element => vec![element],
                 };
@@ -1185,7 +1187,7 @@ impl Compiler<'_> {
                     }
                     self.sql.push_str("}', ");
                     match &value.0 {
-                        ExprKind::Value(value) => self.bind(Value::json(value.to_json()?)),
+                        ExprKind::Value(value) => self.bind(Value::Json(Some(value.to_encoded_json()?))),
                         _ => {
                             self.sql.push_str("to_jsonb(");
                             self.expr(value)?;
@@ -1205,7 +1207,7 @@ impl Compiler<'_> {
                     match (self.driver, &value.0) {
                         (Driver::Sqlite, ExprKind::Value(value)) => {
                             self.sql.push_str("json(");
-                            self.bind(Value::Text(Some(value.to_json()?.to_string().into())));
+                            self.bind(Value::Text(Some(value.to_json_string()?.into())));
                             self.sql.push(')');
                         }
                         (_, ExprKind::Value(Value::Boolean(Some(value)))) => {
@@ -1213,7 +1215,7 @@ impl Compiler<'_> {
                         }
                         (_, ExprKind::Value(json @ Value::Json(Some(_)))) => {
                             self.sql.push_str("json_extract(");
-                            self.bind(Value::Text(Some(json.to_json()?.to_string().into())));
+                            self.bind(Value::Text(Some(json.to_json_string()?.into())));
                             self.sql.push_str(", '$')");
                         }
                         _ => self.expr(value)?,
@@ -1336,8 +1338,23 @@ impl Compiler<'_> {
                 self.sql.push_str(" returning ");
                 self.identifier(column);
             }
-            Returning::Row if self.driver.returns_inserted_rows() => self.sql.push_str(" returning *"),
-            Returning::Row => return Err(crate::error::fail("MySQL can't return an inserted row")),
+            Returning::Row(columns) if self.driver.returns_inserted_rows() => {
+                self.sql.push_str(" returning ");
+                // By name when it can, so the statement returns the same columns after a migration
+                // adds one, which a prepared statement on PostgreSQL requires.
+                match returned_names(columns) {
+                    Some(names) => {
+                        for (index, name) in names.into_iter().enumerate() {
+                            if index > 0 {
+                                self.sql.push_str(", ");
+                            }
+                            self.identifier(name);
+                        }
+                    }
+                    None => self.sql.push('*'),
+                }
+            }
+            Returning::Row(_) => return Err(crate::error::fail("MySQL can't return an inserted row")),
         }
 
         Ok(())
@@ -1605,6 +1622,26 @@ fn single_table(statement: &str, query: &Select) -> Result<()> {
     }
 }
 
+/// `truncate` deletes every row of a table, so it rejects every clause that would choose rows.
+pub(super) fn whole_table(query: &Select) -> Result<()> {
+    let clause = [
+        (!query.filter.is_empty(), "a filter"),
+        (!query.joins.is_empty(), "a join"),
+        (!query.having.is_empty(), "`having`"),
+        (!query.order_by.is_empty(), "`order_by`"),
+        (query.limit.is_some(), "`limit`"),
+        (query.offset.is_some(), "`offset`"),
+    ]
+    .into_iter()
+    .find_map(|(used, clause)| used.then_some(clause));
+    match clause {
+        None => Ok(()),
+        Some(clause) => Err(crate::error::fail(format!(
+            "`truncate` deletes every row, so it can't use {clause}; use `delete` for the rows a query matches"
+        ))),
+    }
+}
+
 fn different_columns(index: usize) -> crate::Error {
     crate::error::fail(format!(
         "row {} of the insert has different columns than row 1",
@@ -1624,4 +1661,25 @@ fn vector_text(embedding: &[f32]) -> String {
     }
     text.push(']');
     text
+}
+
+/// The names of `columns` for an insert's `returning` clause, when each is a named column of the
+/// table, or `None` when the query selects every column or anything else.
+fn returned_names(columns: &[Selection]) -> Option<Vec<&str>> {
+    if columns.is_empty() {
+        return None;
+    }
+    columns
+        .iter()
+        .map(|column| match (&column.expr.0, &column.alias) {
+            (
+                ExprKind::Column(ColumnRef {
+                    name: ColumnName::Named(name),
+                    ..
+                }),
+                None,
+            ) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
 }

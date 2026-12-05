@@ -1906,6 +1906,52 @@ async fn sqlite_truncation_rolls_back_if_the_counter_cannot_reset() -> laravel::
     Ok(())
 }
 
+#[tokio::test]
+async fn truncation_refuses_a_query_that_chooses_rows() -> laravel::Result<()> {
+    let db = sqlite();
+    db.schema()
+        .create("visits", |table| {
+            table.id();
+            table.string("page");
+        })
+        .await?;
+    db.table("visits")
+        .insert([values! { page: "home" }, values! { page: "pricing" }])
+        .await?;
+    let visits = || db.table("visits");
+
+    for (query, clause) in [
+        (visits().filter(col("page").eq("home")), "a filter"),
+        (
+            visits().join("pages", col("pages.name").eq(col("visits.page"))),
+            "a join",
+        ),
+        (
+            visits().group_by(["page"]).having(col("*").count().gt(1_i64)),
+            "`having`",
+        ),
+        (visits().order_by("id"), "`order_by`"),
+        (visits().limit(1), "`limit`"),
+        (visits().offset(1), "`offset`"),
+    ] {
+        let result = query.truncate().await;
+
+        assert_eq!(visits().count().await?, 2, "a query with {clause} emptied the table");
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`truncate` deletes every row, so it can't use {clause}; use `delete` for the rows a query matches"
+            )
+        );
+        assert_eq!(error.location().map(|location| location.file()), Some(file!()));
+    }
+
+    visits().truncate().await?;
+    assert_eq!(visits().count().await?, 0);
+    Ok(())
+}
+
 /// A query names its connection when it's built and resolves it when it runs.
 #[tokio::test]
 async fn queries_resolve_a_named_connection_when_they_run() -> laravel::Result<()> {

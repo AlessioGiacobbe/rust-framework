@@ -1,6 +1,7 @@
 use laravel::axum::body::Body;
 use laravel::http::Request;
 use laravel::validation::Validate;
+use rstest::rstest;
 use serde::Deserialize;
 
 fn request(uri: &str, headers: &[(&str, &str)]) -> Request {
@@ -157,7 +158,7 @@ async fn a_huge_list_of_mistyped_items_reports_only_the_first_thousand_fields() 
 async fn json_values_keep_the_submitted_number_spelling() {
     #[derive(Debug, Deserialize, Validate)]
     struct Payload {
-        value: serde_json::Value,
+        value: Box<serde_json::value::RawValue>,
     }
 
     async fn json(body: String) -> Request {
@@ -171,20 +172,16 @@ async fn json_values_keep_the_submitted_number_spelling() {
         request
     }
 
-    for (text, retained) in [
-        ("12.0", "12.0"),
-        ("12.00", "12.00"),
-        ("1e0", "1e+0"),
-        ("1e400", "1e+400"),
-    ] {
+    for text in ["12.0", "12.00", "1e0", "1e400", "12345678901234567890.123456789"] {
         let request = json(format!(r#"{{"value":{text}}}"#)).await;
-        assert_eq!(request.parse::<Payload>().unwrap().value.to_string(), retained);
+        assert_eq!(request.parse::<Payload>().unwrap().value.get(), text);
     }
 
-    let request = json(r#"{"value":12345678901234567890.123456789}"#.to_owned()).await;
+    // An untrusted object with `$serde_json::private::RawValue` must remain a JSON object, not spoof raw JSON.
+    let spoof = json(r#"{"value":{"$serde_json::private::RawValue":"not valid json"}}"#.to_owned()).await;
     assert_eq!(
-        request.parse::<Payload>().unwrap().value.to_string(),
-        "12345678901234567890.123456789"
+        spoof.parse::<Payload>().unwrap().value.get(),
+        r#"{"$serde_json::private::RawValue":"not valid json"}"#
     );
 }
 
@@ -216,6 +213,17 @@ fn the_host_and_scheme_are_known() {
 
     assert_eq!(request.host(), "shop.example.com");
     assert!(!request.is_secure());
+}
+
+#[rstest]
+#[case::ascii("/admin/users", "admin/*", true)]
+#[case::accented("/caf%C3%A9/menu", "café/*", true)]
+#[case::arabic("/%D9%85%D9%82%D8%A7%D9%84%D8%A7%D8%AA/5", "مقالات/*", true)]
+#[case::space("/my%20files/report", "my files/*", true)]
+#[case::already_encoded("/caf%C3%A9/menu", "caf%C3%A9/*", true)]
+#[case::other_text("/cafe/menu", "café/*", false)]
+fn paths_resemble_patterns_written_as_readable_text(#[case] path: &str, #[case] pattern: &str, #[case] expected: bool) {
+    assert_eq!(request(path, &[]).resembles(pattern), expected);
 }
 
 #[test]

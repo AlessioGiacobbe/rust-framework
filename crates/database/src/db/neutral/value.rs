@@ -93,7 +93,9 @@ impl Value<'_> {
     /// that doesn't derive `db::Json`. If serialization fails, the query returns the error when it
     /// runs.
     pub fn json(value: impl serde::Serialize) -> Self {
-        Self::Json(Some(EncodedJson(serde_json::to_value(value).map_err(Arc::new))))
+        Self::Json(Some(EncodedJson(
+            serde_json::to_value(value).map(JsonPayload::Value).map_err(Arc::new),
+        )))
     }
 
     #[doc(hidden)]
@@ -155,38 +157,101 @@ impl Value<'_> {
         }
     }
 
-    /// This value as a JSON document. SQL NULL becomes JSON null, and decimals become exact numbers.
-    pub(crate) fn to_json(&self) -> crate::Result<serde_json::Value> {
-        let json = match self {
-            Self::Boolean(value) => serde_json::to_value(value),
-            Self::SmallInteger(value) => serde_json::to_value(value),
-            Self::Integer(value) => serde_json::to_value(value),
-            Self::BigInteger(value) => serde_json::to_value(value),
-            Self::UnsignedInteger(value) => serde_json::to_value(value),
-            Self::Real(value) => serde_json::to_value(value),
-            Self::Double(value) => serde_json::to_value(value),
-            Self::Text(value) => serde_json::to_value(value),
-            Self::Binary(value) => serde_json::to_value(value),
-            Self::Date(value) => serde_json::to_value(value),
-            Self::Time(value) => serde_json::to_value(value),
-            Self::DateTime(value) => serde_json::to_value(value),
-            Self::Timestamp(value) => serde_json::to_value(value),
-            Self::Decimal(None) | Self::Json(None) => Ok(serde_json::Value::Null),
-            Self::Decimal(Some(value)) => value.to_string().parse().map(serde_json::Value::Number),
-            Self::Json(Some(EncodedJson(json))) => return json.clone().map_err(crate::Error::from),
-            Self::Uuid(value) => serde_json::to_value(value),
-            Self::Ulid(value) => serde_json::to_value(value),
-            Self::Vector(value) => serde_json::to_value(value),
+    /// This value as an encoded JSON document. SQL NULL becomes JSON null, and decimals become exact numbers.
+    pub(crate) fn to_encoded_json(&self) -> crate::Result<EncodedJson> {
+        let payload = match self {
+            Self::Boolean(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::SmallInteger(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Integer(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::BigInteger(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::UnsignedInteger(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Real(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Double(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Text(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Binary(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Date(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Time(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::DateTime(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Timestamp(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Decimal(None) | Self::Json(None) => Ok(JsonPayload::Value(serde_json::Value::Null)),
+            Self::Decimal(Some(value)) => {
+                serde_json::value::RawValue::from_string(value.to_string()).map(JsonPayload::Raw)
+            }
+            Self::Json(Some(EncodedJson(json))) => {
+                return json
+                    .clone()
+                    .map(|payload| EncodedJson(Ok(payload)))
+                    .map_err(crate::Error::from);
+            }
+            Self::Uuid(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Ulid(value) => serde_json::to_value(value).map(JsonPayload::Value),
+            Self::Vector(value) => serde_json::to_value(value).map(JsonPayload::Value),
         };
 
-        Ok(json?)
+        Ok(EncodedJson(Ok(payload?)))
+    }
+
+    /// This value serialized as a JSON string, preserving exact decimal numbers.
+    pub(crate) fn to_json_string(&self) -> crate::Result<String> {
+        let encoded = self.to_encoded_json()?;
+        match encoded.0 {
+            Ok(payload) => Ok(payload.to_json_string()),
+            Err(error) => Err(crate::Error::from(error)),
+        }
+    }
+
+    /// This value as a [`serde_json::Value`]. Decimals that fit in `i64`/`f64` become JSON numbers.
+    pub(crate) fn to_json_value(&self) -> crate::Result<serde_json::Value> {
+        let encoded = self.to_encoded_json()?;
+        match encoded.0 {
+            Ok(JsonPayload::Value(value)) => Ok(value),
+            Ok(JsonPayload::Raw(raw)) => Ok(serde_json::from_str(raw.get())?),
+            Err(error) => Err(crate::Error::from(error)),
+        }
+    }
+}
+
+/// The JSON payload inside an [`EncodedJson`].
+#[derive(Clone, Debug)]
+pub(crate) enum JsonPayload {
+    Value(serde_json::Value),
+    Raw(Box<serde_json::value::RawValue>),
+}
+
+impl JsonPayload {
+    pub(crate) fn to_json_string(&self) -> String {
+        match self {
+            Self::Value(value) => value.to_string(),
+            Self::Raw(raw) => raw.get().to_owned(),
+        }
+    }
+}
+
+impl PartialEq for JsonPayload {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Value(left), Self::Value(right)) => left == right,
+            (Self::Raw(left), Self::Raw(right)) => left.get() == right.get(),
+            (Self::Value(value), Self::Raw(raw)) | (Self::Raw(raw), Self::Value(value)) => {
+                serde_json::to_string(value).ok().as_deref() == Some(raw.get())
+            }
+        }
+    }
+}
+
+impl serde::Serialize for JsonPayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Value(value) => value.serialize(serializer),
+            Self::Raw(raw) => raw.serialize(serializer),
+        }
     }
 }
 
 /// The JSON that a [`Value::Json`] binds, or the error from serializing it. The query returns
 /// that error when it executes.
 #[derive(Clone, Debug)]
-pub struct EncodedJson(pub(crate) Result<serde_json::Value, Arc<serde_json::Error>>);
+pub struct EncodedJson(pub(crate) Result<JsonPayload, Arc<serde_json::Error>>);
 
 /// Equal when both hold the same JSON. A serialization error equals nothing.
 impl PartialEq for EncodedJson {
@@ -558,3 +623,26 @@ macro_rules! text_newtype_values {
 
 text_newtype_values!(crate::hash::PasswordHash);
 text_newtype_values!(laravel_core::auth::RememberToken);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_to_encoded_json_preserves_exact_precision() {
+        for raw in ["0.1", "12.00", "0.00", "-12345678901234567890.1234567890"] {
+            let decimal: Decimal = raw.parse().unwrap();
+            let value = Value::Decimal(Some(Cow::Borrowed(&decimal)));
+            let encoded = value.to_encoded_json().unwrap();
+            assert_eq!(value.to_json_string().unwrap(), raw);
+            assert_eq!(serde_json::to_string(&encoded).unwrap(), raw);
+        }
+
+        let null_decimal = Value::Decimal(None);
+        assert_eq!(null_decimal.to_json_string().unwrap(), "null");
+        assert_eq!(
+            serde_json::to_string(&null_decimal.to_encoded_json().unwrap()).unwrap(),
+            "null"
+        );
+    }
+}

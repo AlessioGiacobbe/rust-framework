@@ -243,7 +243,7 @@ pub fn add_template_function(views: &mut crate::view::ViewConfig) {
     views.minijinja(|environment| {
         environment.add_function("feature", |name: &str| {
             shared(name)
-                .map(|value| crate::view::json_value(&value))
+                .map(|value| crate::view::minijinja::Value::from_serialize(&value))
                 .map_err(|message| Error::new(ErrorKind::InvalidOperation, message))
         });
     });

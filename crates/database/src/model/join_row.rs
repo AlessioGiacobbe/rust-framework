@@ -200,7 +200,7 @@ pub trait JoinItem<N>: Clone + Send + Sync + 'static {
     fn __unwritten() -> Option<Self>;
 }
 
-impl<N: Send + Sync + 'static> JoinItem<N> for () {
+impl<N: Model> JoinItem<N> for () {
     type Item = N;
     type Values = Values;
 
@@ -227,7 +227,7 @@ impl<N: Send + Sync + 'static> JoinItem<N> for () {
     }
 }
 
-impl<N: Send + Sync + 'static, J: JoinRow> JoinItem<N> for J {
+impl<N: Model, J: JoinRow> JoinItem<N> for J {
     type Item = Joined<N, J>;
     type Values = JoinValues<J>;
 

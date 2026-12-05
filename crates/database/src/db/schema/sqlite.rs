@@ -358,35 +358,40 @@ struct Definition<'s> {
 impl<'s> Definition<'s> {
     fn parse(sql: &'s str) -> Option<Self> {
         let mut depth = 0;
-        let mut start = None;
+        // The span from the current definition's first token to its last, which leaves out the
+        // comments around it, so a comment after the last definition can't swallow added ones...
+        let mut definition: Option<(usize, usize)> = None;
         let mut definitions = Vec::new();
         let mut position = 0;
         while let Some((token_start, token_end)) = token(sql, position) {
             position = token_end;
             match &sql[token_start..token_end] {
-                "(" => {
-                    depth += 1;
-                    if depth == 1 {
-                        start = Some(token_end);
-                    }
+                "(" if depth == 0 => {
+                    depth = 1;
+                    continue;
                 }
-                ")" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        definitions.push(sql[start?..token_start].trim());
-                        let (columns, constraints) = split_constraints(definitions);
-                        return Some(Self {
-                            columns,
-                            constraints,
-                            options: sql[token_end..].trim(),
-                        });
-                    }
+                ")" if depth == 1 => {
+                    let (start, end) = definition?;
+                    definitions.push(&sql[start..end]);
+                    let (columns, constraints) = split_constraints(definitions);
+                    return Some(Self {
+                        columns,
+                        constraints,
+                        options: sql[token_end..].trim(),
+                    });
                 }
                 "," if depth == 1 => {
-                    definitions.push(sql[start?..token_start].trim());
-                    start = Some(token_end);
+                    let (start, end) = definition.take()?;
+                    definitions.push(&sql[start..end]);
+                    continue;
                 }
+                "(" => depth += 1,
+                ")" => depth -= 1,
                 _ => {}
+            }
+            if depth > 0 {
+                let start = definition.map_or(token_start, |(start, _)| start);
+                definition = Some((start, token_end));
             }
         }
 
@@ -563,9 +568,9 @@ fn renamed_index(sql: &str, to: &str) -> Option<String> {
 }
 
 /// The next token from `from`: a quoted identifier or string, a word, or one other character.
+/// Comments are skipped like whitespace.
 fn token(sql: &str, from: usize) -> Option<(usize, usize)> {
-    let rest = &sql[from..];
-    let start = from + rest.len() - rest.trim_start().len();
+    let start = after_blanks(sql, from);
     let mut chars = sql[start..].char_indices();
     let (_, first) = chars.next()?;
     let close = match first {
@@ -598,6 +603,22 @@ fn token(sql: &str, from: usize) -> Option<(usize, usize)> {
     }
 
     Some((start, start + first.len_utf8()))
+}
+
+/// The position after the whitespace and comments at `from`. SQLite keeps the comments of a
+/// `create table` statement in its definition, as they were written.
+fn after_blanks(sql: &str, mut from: usize) -> usize {
+    loop {
+        let rest = sql[from..].trim_start();
+        from = sql.len() - rest.len();
+        if let Some(comment) = rest.strip_prefix("--") {
+            from += 2 + comment.find('\n').map_or(comment.len(), |end| end + 1);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            from += 2 + comment.find("*/").map_or(comment.len(), |end| end + 2);
+        } else {
+            return from;
+        }
+    }
 }
 
 fn unquote(token: &str) -> String {

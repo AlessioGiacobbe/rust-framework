@@ -210,6 +210,7 @@ pub struct ConnectionConfig {
     pub read: Option<Endpoint>,
     /// Whether reads use the writer after the current request, command, or scope has written. A
     /// read that runs concurrently with a write may still use a reader, so await the write first.
+    /// Defaults to `true`.
     pub sticky: bool,
 }
 
@@ -306,7 +307,7 @@ impl ConnectionConfig {
             max_lifetime: Some(ExactDuration::new(Duration::from_mins(30))),
             write: None,
             read: None,
-            sticky: false,
+            sticky: true,
         }
     }
 
@@ -418,8 +419,7 @@ impl ConnectionConfig {
     /// use laravel::config::database::{ConnectionConfig, Endpoint};
     ///
     /// let connection = ConnectionConfig::new("postgres://app@primary/app")
-    ///     .read(Endpoint::hosts(["replica-1", "replica-2"]))
-    ///     .sticky(true);
+    ///     .read(Endpoint::hosts(["replica-1", "replica-2"]));
     ///
     /// assert!(connection.read.is_some());
     /// assert!(connection.sticky);
@@ -539,7 +539,6 @@ impl fmt::Debug for Source {
 ///
 /// let mut connection = ConnectionConfig::new("postgres://app:secret@primary/app");
 /// connection.read = Some(Endpoint::hosts(["replica-1", "replica-2:6432"]));
-/// connection.sticky = true;
 ///
 /// let mixed: Endpoint = "replica-1:5432,postgres://reader:secret@replica-2/app".parse().unwrap();
 /// assert!(matches!(mixed.hosts[1], Host::Url(_)));

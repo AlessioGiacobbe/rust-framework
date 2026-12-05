@@ -634,6 +634,16 @@ async fn meilisearch_quotes_text_and_returns_the_raw_response() {
         // Meilisearch keeps the key sortable, so ordering by it needs no mark.
         Article::search("rust").order_by(Article::id.desc()).raw().await?;
         assert_eq!(http.sent()[1].json::<Value>()?["sort"], json!(["id:desc"]));
+
+        Article::search("rust")
+            .filter(col("rank").is_null())
+            .filter(col("published").is_not_null())
+            .raw()
+            .await?;
+        assert_eq!(
+            http.sent()[2].json::<Value>()?["filter"],
+            json!("rank IS NULL AND published IS NOT NULL")
+        );
         Ok::<_, laravel::Error>(())
     })
     .await

@@ -425,17 +425,19 @@ impl fmt::Debug for Encrypter {
     }
 }
 
-/// The application's encrypter, which the kernel puts in each request's extensions.
+/// The application's encrypter, from the request's extensions or the active context.
 ///
 /// # Errors
 ///
 /// Fails when the request has no encrypter, or when the application's key is missing or invalid.
-pub fn of_request(extensions: &http::Extensions) -> Result<&Encrypter, KeyError> {
-    extensions
-        .get::<Result<Encrypter, KeyError>>()
-        .ok_or(KeyError::Missing)?
-        .as_ref()
-        .map_err(Clone::clone)
+pub fn of_request(extensions: &http::Extensions) -> Result<Encrypter, KeyError> {
+    if let Some(encrypter) = extensions.get::<Result<Encrypter, KeyError>>() {
+        return encrypter.clone();
+    }
+    if let Some(context) = crate::context::Context::current() {
+        return crate::context::Internals::encrypter_result(&context);
+    }
+    Err(KeyError::Missing)
 }
 
 #[derive(Serialize, Deserialize)]

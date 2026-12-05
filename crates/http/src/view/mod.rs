@@ -30,8 +30,6 @@ pub use self::engine::{DataLayers, Engine, Template, TemplateError};
 pub use self::finder::{ViewError, ViewFile, ViewFinder, ViewSource};
 #[cfg(feature = "minijinja")]
 pub use self::jinja::MiniJinja;
-#[cfg(feature = "minijinja")]
-pub use self::jinja::json_value;
 use crate::config::Config;
 use crate::context::{Context, Internals};
 use crate::error::Result;
