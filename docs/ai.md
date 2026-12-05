@@ -1,0 +1,931 @@
+# AI
+
+- [Introduction](#introduction)
+- [Configuration](#configuration)
+    - [Providers and failover](#providers-and-failover)
+    - [Custom providers](#custom-providers)
+- [Prompts and agents](#prompts-and-agents)
+    - [One-off prompts](#one-off-prompts)
+    - [Defining agents](#defining-agents)
+    - [Attachments](#attachments)
+    - [Prompt caching](#prompt-caching)
+- [Structured output](#structured-output)
+- [Tools](#tools)
+    - [Defining tools](#defining-tools)
+    - [Concurrency and errors](#concurrency-and-errors)
+    - [Dynamic, client, and provider tools](#dynamic-client-and-provider-tools)
+    - [Tool choice and repair](#tool-choice-and-repair)
+- [Controlling the step loop](#controlling-the-step-loop)
+    - [Preparing steps and stop conditions](#preparing-steps-and-stop-conditions)
+    - [Pruning conversation history](#pruning-conversation-history)
+    - [Step middleware](#step-middleware)
+    - [Live steering](#live-steering)
+- [Tool approvals](#tool-approvals)
+    - [Requiring approval](#requiring-approval)
+    - [Resuming after approval](#resuming-after-approval)
+    - [Combining approvals with workflows](#combining-approvals-with-workflows)
+- [Streaming](#streaming)
+    - [HTTP streams](#http-streams)
+    - [Consuming streams in Rust](#consuming-streams-in-rust)
+    - [Broadcasting streams](#broadcasting-streams)
+- [Conversations](#conversations)
+- [Events and tracing](#events-and-tracing)
+- [Testing](#testing)
+
+<a name="introduction"></a>
+## Introduction
+
+The `laravel::ai` module gives your application a unified interface for text generation, structured output, tool calling, streaming, and multi-step agents across AI providers. For example, a customer support application can define an agent with instructions and tools, prompt it from a route handler, and return its streamed reply directly to the browser:
+
+```rust
+use laravel::ai;
+
+#[ai::agent(
+    model = "claude-sonnet-4-5",
+    instructions = "You are a concise customer support assistant.",
+    tools = [lookup_order],
+)]
+pub struct SupportAgent;
+
+/// Look up an order's shipping status by its order number.
+#[ai::tool]
+async fn lookup_order(order_id: u64) -> laravel::Result<String> {
+    // Load the order from your database...
+    Ok(format!("Order #{order_id} is out for delivery."))
+}
+```
+
+In a handler, call `prompt` and return the `Response<T>` directly, or call `stream` to return server-sent events:
+
+```rust
+use laravel::ai::{self, Agent};
+
+use crate::ai::agents::SupportAgent;
+
+pub async fn ask() -> laravel::Result<ai::Response<String>> {
+    SupportAgent
+        .prompt("Where is order #42?")
+        .await
+}
+```
+
+When the model calls `lookup_order`, Laravel validates the arguments, runs the function, feeds the tool's output back to the model, and continues until the model finishes answering. You may keep your agents under `src/ai/agents/` and their shared tools under `src/ai/tools/`, or colocate a tool next to the agent that uses it.
+
+<a name="configuration"></a>
+## Configuration
+
+AI support is an optional Cargo feature so applications that do not use it pay zero compile time. Enable `ai` on `laravel-rust` in your `Cargo.toml`:
+
+```toml
+[dependencies]
+laravel-rust = { version = "1", features = ["ai"] }
+```
+
+Laravel reads your provider settings from environment variables. Set an API key for the provider you want to use, and optionally set `AI_PROVIDER` to pick the default provider:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `AI_PROVIDER` | `anthropic` | Selects the default provider: `anthropic`, `openai`, `laravel-cloud`, `ollama`, or a custom name you add in config. |
+| `ANTHROPIC_API_KEY` | None | API key for the built-in `anthropic` provider (Messages API). |
+| `ANTHROPIC_MODEL` | `claude-sonnet-4-5` | Default model for `anthropic`. Override tiers with `ANTHROPIC_CHEAPEST_MODEL` and `ANTHROPIC_SMARTEST_MODEL`. |
+| `OPENAI_API_KEY` | None | API key for the built-in `openai` provider (Responses API). |
+| `OPENAI_MODEL` | `gpt-5` | Default model for `openai`. Override tiers with `OPENAI_CHEAPEST_MODEL` and `OPENAI_SMARTEST_MODEL`. |
+| `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY` | None | API key for the built-in `laravel-cloud` provider on [Laravel Cloud](https://laravel.com/cloud). Routes Claude models through the Anthropic Messages endpoint and other models through stateless Open Responses. |
+| `LARAVEL_CLOUD_MODEL_GATEWAY_URL` | `https://gateway.laravel.cloud` | Base URL for `laravel-cloud`. Override tiers with `LARAVEL_CLOUD_MODEL`, `LARAVEL_CLOUD_CHEAPEST_MODEL`, and `LARAVEL_CLOUD_SMARTEST_MODEL`. |
+| `OLLAMA_URL` | `http://localhost:11434/v1` | Base URL for the built-in `ollama` provider (Chat Completions API). Set `OLLAMA_MODEL` for its default model. |
+
+<a name="providers-and-failover"></a>
+### Providers and failover
+
+When environment variables are not enough, such as when you want to register an OpenAI-compatible gateway or configure automatic failover across providers, customize `laravel::config::ai::Ai` in `src/app.rs`. Start from `Ai::from_env(env)` and add only the providers you need:
+
+```rust
+use laravel::config::ai::{Ai, OpenAiCompatible, ProviderConfig};
+
+.with_config(|config, env| {
+    let mut ai = Ai::from_env(env);
+
+    ai.add_provider(
+        "groq",
+        OpenAiCompatible::new("https://api.groq.com/openai/v1")
+            .api_key(env.get("GROQ_API_KEY").unwrap_or_default())
+            .default_model("llama-3.3-70b-versatile"),
+    );
+
+    ai.add_provider("resilient", ProviderConfig::failover(["anthropic", "openai", "groq"]));
+    ai.default = "resilient".into();
+
+    config.set(ai);
+})
+```
+
+A failover provider tries each target in order whenever a provider returns a transient failure, such as a rate limit (`429`), an overloaded error (`529`), a server error (`5xx`), or a connection failure. Failover never retries client validation errors (`400`) and never switches providers after a stream has already sent tokens to the caller.
+
+Instead of hard-coding a model ID on an agent that runs across failover providers, pass a model tier such as `Model::Cheapest` or `Model::Smartest`:
+
+```rust
+use laravel::ai::{self, Model};
+
+let response = ai::prompt("Classify this ticket.")
+    .provider("resilient")
+    .model(Model::Cheapest)
+    .await?;
+```
+
+Each provider in the failover list resolves `Model::Cheapest` and `Model::Smartest` to its own configured tier model.
+
+<a name="custom-providers"></a>
+### Custom providers
+
+To integrate an internal gateway or another model vendor, implement `TextProvider` and register the driver on `app.ai()` in `src/app.rs` or a [service provider](packages.md#service-providers). A `TextProvider` handles one model step at a time, while Laravel's loop still runs tools, structured output retries, middleware, approvals, and streaming on top of it:
+
+```rust
+use laravel::ai::{StepEvent, StepRequest, StepResponse, StepStream, TextProvider};
+use laravel::config::ai::{Ai, ProviderConfig};
+
+struct InternalGateway {
+    endpoint: String,
+}
+
+impl TextProvider for InternalGateway {
+    async fn stream_step(&self, request: &StepRequest) -> laravel::Result<StepStream> {
+        // Call your gateway and yield StepEvent items ending with StepEvent::Finish...
+        let response = StepResponse::text("Hello from gateway", "gateway", &request.model);
+
+        Ok(Box::pin(futures_util::stream::iter([Ok(StepEvent::Finish(response))])))
+    }
+}
+```
+
+Register the driver with `extend` and point a named provider in `Ai` at it:
+
+```rust
+.with_config(|config, env| {
+    let mut ai = Ai::from_env(env);
+
+    ai.add_provider(
+        "gateway",
+        ProviderConfig::custom("internal-gateway").default_model("internal-v1"),
+    );
+
+    config.set(ai);
+})
+.with_services(|app| {
+    app.ai().extend("internal-gateway", |_container, _definition| async {
+        Ok(InternalGateway {
+            endpoint: "https://llm.internal".into(),
+        })
+    });
+})
+```
+
+You only need to implement `stream_step`. `TextProvider::generate_step` has a default implementation that collects `stream_step`, and you may override it when your provider has a faster non-streaming endpoint.
+
+<a name="prompts-and-agents"></a>
+## Prompts and agents
+
+<a name="one-off-prompts"></a>
+### One-off prompts
+
+When you need a quick generation without defining a dedicated agent struct, call `ai::prompt` for plain text or `ai::agent` when you want system instructions, tools, or structured output. Both return a `PendingPrompt` that you configure with chained methods and then `.await` or `.stream()`:
+
+```rust
+use laravel::ai;
+
+let summary = ai::prompt("Summarize this changelog in two bullets.")
+    .model("claude-haiku-4-5")
+    .temperature(0.2)
+    .await?
+    .output;
+```
+
+Use `ai::agent` when the call needs system instructions:
+
+```rust
+use laravel::ai;
+
+let response = ai::agent("You are a terse technical editor.")
+    .provider("openai")
+    .max_tokens(300)
+    .prompt("Tighten this paragraph: ...")
+    .await?;
+```
+
+<a name="defining-agents"></a>
+### Defining agents
+
+When an agent has fixed instructions and no per-invocation state, apply `#[ai::agent]` directly to a unit struct. You can declare its `instructions`, `output`, `tools`, `middleware`, and model options in the attribute:
+
+```rust
+use laravel::ai::{self, Agent};
+
+#[ai::agent(
+    provider = "anthropic",
+    model = "claude-sonnet-4-5",
+    instructions = "Summarize incoming support tickets in two concise sentences.",
+    max_steps = 4,
+)]
+pub struct TicketSummarizer;
+```
+
+Call unit-struct agents directly, or return `Response<T>` straight from a route handler:
+
+```rust
+use laravel::ai::{self, Agent};
+use laravel::http::Request;
+
+pub async fn summarize(request: Request) -> laravel::Result<ai::Response<String>> {
+    TicketSummarizer
+        .prompt(request.input("ticket")?)
+        .await
+}
+```
+
+`Response<String>` implements `Display`, `AsRef<str>`, and `IntoResponse` (returning `200 OK` plain text). A `Response<T>` with a structured output type returns `200 OK` JSON, and a response paused for tool approval returns `202 Accepted` JSON containing `pending_approvals`.
+
+When an agent needs per-invocation state, dynamic instructions, or custom loop hooks, put `#[ai::agent]` on `impl Agent for MyAgent` instead:
+
+```rust
+use laravel::ai::{self, Agent};
+use laravel::prelude::*;
+
+pub struct BillingAgent {
+    pub account_id: i64,
+}
+
+#[ai::agent(
+    provider = "anthropic",
+    model = "claude-sonnet-4-5",
+    max_steps = 10,
+    timeout = 60.seconds(),
+)]
+impl Agent for BillingAgent {
+    fn instructions(&self) -> String {
+        format!("You assist account #{} with invoices and refunds.", self.account_id)
+    }
+}
+```
+
+Any option declared in `#[ai::agent(...)]` can be overridden on a single call through the `PendingPrompt` builder:
+
+```rust
+let reply = BillingAgent { account_id: 42 }
+    .prompt("Why was my invoice higher this month?")
+    .model("claude-opus-4-6")
+    .max_steps(5)
+    .await?;
+```
+
+The returned `Response<T>` carries `output`, `text`, `reasoning`, `usage`, `steps`, `messages`, `citations`, `provider`, `model`, `finish_reason`, and `stopped_by`.
+
+<a name="attachments"></a>
+### Attachments
+
+To send images, PDFs, or other documents alongside a prompt, call `attach` on the `PendingPrompt`. You may attach raw bytes, a remote URL, a file on a [storage disk](filesystem.md), or an `UploadedFile` from a multipart request:
+
+```rust
+use laravel::ai::{self, Attachment};
+
+let response = ai::prompt("Extract the invoice total from this PDF.")
+    .attach(Attachment::from_bytes(pdf_bytes, "application/pdf").with_filename("invoice.pdf"))
+    .await?;
+```
+
+To pass an image by URL, use `Attachment::from_url`:
+
+```rust
+let response = ai::prompt("Describe what is shown in this screenshot.")
+    .attach(Attachment::from_url("https://example.com/screen.png", "image/png"))
+    .await?;
+```
+
+<a name="prompt-caching"></a>
+### Prompt caching
+
+When an agent sends long instructions or many tool definitions on every turn, enable prompt caching in `#[ai::agent(...)]` or on the call to mark those blocks for provider-side caching:
+
+```rust
+#[ai::agent(
+    model = "claude-sonnet-4-5",
+    cache_instructions,
+    cache_tool_definitions,
+)]
+impl Agent for DocsAgent {
+    fn instructions(&self) -> String {
+        include_str!("../../docs/reference.md").into()
+    }
+}
+```
+
+Anthropic translates these flags into ephemeral `cache_control` breakpoints, and `response.usage` reports `cache_write_input_tokens` and `cache_read_input_tokens` when the provider returns them.
+
+<a name="structured-output"></a>
+## Structured output
+
+When your application needs typed data instead of prose, derive `ai::Schema` on a `Serialize` and `Deserialize` struct or enum and set `type Output` on your agent. Laravel generates a strict JSON Schema from the type, sends it to the model, parses the reply, and checks any `#[validate(..)]` constraints at runtime:
+
+```rust
+use laravel::ai::{self, Agent, Schema};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+pub struct TicketTriage {
+    /// Priority bucket for the ticket.
+    pub priority: Priority,
+    /// Confidence score from 0 to 100.
+    #[validate(min = 0, max = 100)]
+    pub confidence: u8,
+    /// One-sentence summary for the queue view.
+    #[validate(min_length = 5, max_length = 140)]
+    pub summary: String,
+    /// Optional team handle if an owner is obvious.
+    pub assignee: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Low,
+    Normal,
+    Urgent,
+}
+
+#[derive(Default)]
+pub struct TriageAgent;
+
+#[ai::agent(model = "claude-sonnet-4-5")]
+impl Agent for TriageAgent {
+    type Output = TicketTriage;
+
+    fn instructions(&self) -> String {
+        "Classify incoming customer support tickets.".into()
+    }
+}
+```
+
+Calling `TriageAgent.prompt(...)` returns `Response<TicketTriage>`, so `response.output` is already a validated `TicketTriage`:
+
+```rust
+let triage = TriageAgent
+    .prompt("Checkout returns HTTP 500 for every card.")
+    .await?
+    .output;
+```
+
+You may also request structured output on an ad-hoc `ai::agent` call with `output::<T>()`:
+
+```rust
+let triage = ai::agent("Classify incoming customer support tickets.")
+    .output::<TicketTriage>()
+    .prompt("How do I update my billing email?")
+    .await?
+    .output;
+```
+
+Doc comments on fields and enum variants become JSON Schema `description` fields for the model. `Option<T>` fields are omitted from `required`. Supported `#[validate(..)]` keywords are `min` (or `min_value`), `max` (or `max_value`), `min_length`, `max_length`, `min_items`, `max_items`, and `pattern`.
+
+If the model returns malformed JSON or violates a `#[validate(..)]` constraint, Laravel automatically appends the validation error and retries once when step budget remains. If the retry also fails, the call returns an `ai::InvalidOutput` error.
+
+<a name="tools"></a>
+## Tools
+
+<a name="defining-tools"></a>
+### Defining tools
+
+Tools let an agent read application data or take actions during a run. Every `#[ai::tool]` function runs inside the active Laravel application context, so it can query your database and models directly, read `cache` or `storage`, and inject services from the container.
+
+Mark an `async fn` with `#[ai::tool]`, document the function and its parameters with doc comments, and attach it with `#[ai::agent(tools = [...])]` or `Agent::tools`:
+
+```rust
+use laravel::ai::{self, Agent, ToolContext};
+use laravel::container::Inject;
+use serde_json::{Value, json};
+
+use crate::services::BillingClient;
+
+pub struct SupportAgent {
+    pub tenant_id: i64,
+}
+
+/// Look up an order for the current tenant.
+#[ai::tool]
+async fn lookup_order(
+    agent: &SupportAgent,
+    billing: Inject<BillingClient>,
+    ctx: ToolContext,
+    /// Numeric order ID to inspect.
+    #[validate(min = 1)]
+    order_id: u64,
+) -> laravel::Result<Value> {
+    ctx.emit_preliminary(ai::ToolOutput::text(format!("Looking up order #{order_id}...")));
+
+    let status = billing.order_status(agent.tenant_id, order_id).await?;
+
+    Ok(json!({ "order_id": order_id, "status": status }))
+}
+
+#[ai::agent(model = "claude-sonnet-4-5", tools = [lookup_order, ai::tools::web_search()])]
+impl Agent for SupportAgent {
+    fn instructions(&self) -> String {
+        "Answer questions about customer orders.".into()
+    }
+}
+```
+
+Parameters are classified automatically:
+
+- A leading `&MyAgent` parameter borrows the running agent instance. It must be a shared reference because tools may run concurrently.
+- `Inject<T>` and `Section<T>` parameters resolve from the [service container](container.md) and never appear in the schema sent to the model.
+- `ToolContext` carries `invocation_id`, `tool_call_id`, `step_number`, and `emit_preliminary` for streaming progress updates, and never appears in the schema.
+- Every remaining parameter becomes a JSON Schema property using its type, doc comment, and `#[validate(..)]` rules.
+
+Tools that cannot fail may omit `laravel::Result` and return any `Serialize` value or `ToolOutput` directly:
+
+```rust
+/// Return the current UTC timestamp.
+#[ai::tool]
+async fn current_time() -> String {
+    laravel::now().to_string()
+}
+```
+
+You can also mix `#[ai::tool]` functions with provider tools in `ai::tools![lookup_order, ai::tools::web_search()]`, or add a single tool on one prompt call with `.tool(lookup_order::tool())` or `.tool(ai::tools::web_search())`.
+
+`#[ai::tool]` keeps your original `async fn` intact, so you can call `lookup_order(&agent, Inject::from(billing), ToolContext::default(), 42).await` directly in a unit test without involving a model.
+
+<a name="concurrency-and-errors"></a>
+### Concurrency and errors
+
+When a model requests several tool calls in one step, Laravel runs them concurrently and returns their results in the order the model requested them. To cap concurrency on an agent or prompt, set `tool_call_concurrency`. To force a specific tool to run alone without overlapping other tool calls in the same step, mark it `sequential`:
+
+```rust
+/// Append an entry to the account ledger.
+#[ai::tool(sequential)]
+async fn record_ledger_entry(amount_cents: i64, memo: String) -> laravel::Result<String> {
+    // Write the entry...
+    Ok("Recorded.".into())
+}
+```
+
+Tool errors follow a safe default so internal failures do not leak into model prompts. Errors with a `4xx` HTTP status, such as `laravel::abort_with(404, "Order #999 does not exist.")`, and argument validation errors are returned to the model as a failed tool result so the model can recover. Any `5xx` or unexpected error is reported through `laravel::report` and returned to the model as `"The tool call failed."`.
+
+<a name="dynamic-client-and-provider-tools"></a>
+### Dynamic, client, and provider tools
+
+When a tool's schema is only known at runtime, such as an MCP tool or a database-defined webhook, build it with `Tool::dynamic`:
+
+```rust
+use laravel::ai::{Tool, ToolOutput, Tools};
+use serde_json::json;
+
+let ping = Tool::dynamic(
+    "ping",
+    "Check whether a service responds.",
+    json!({
+        "type": "object",
+        "properties": { "host": { "type": "string" } },
+        "required": ["host"],
+    }),
+    |_ctx, args| async move {
+        let host = args["host"].as_str().unwrap_or_default();
+        Ok(ToolOutput::text(format!("{host} is reachable.")))
+    },
+);
+
+let tools = Tools::new().with(ping);
+```
+
+If a tool executes in the browser or a mobile client rather than on the server, register it with `Tool::client(name, description, schema)`. When the model invokes a client tool, the loop pauses with `StoppedBy::ToolWithoutExecute` so your application can return the pending tool call to the client.
+
+Built-in provider tools and sub-agent delegation live in `laravel::ai::tools`:
+
+```rust
+use laravel::ai::{Tools, tools};
+
+let tools = Tools::new()
+    .with(tools::web_search().max_uses(3))
+    .with(tools::web_fetch())
+    .with(tools::agent(
+        "research",
+        "Delegate deep research questions to a specialist agent.",
+        ResearchAgent::default,
+    ));
+```
+
+`ai::tools` provides `web_search()`, `web_fetch()`, `code_execution()`, `file_search(store_ids)`, and `agent(name, description, factory)`.
+
+<a name="tool-choice-and-repair"></a>
+### Tool choice and repair
+
+To force the model to call a tool on the first step, set `tool_choice(ToolChoice::Required)` or `tool_choice(ToolChoice::tool("lookup_order"))`. After step 0 completes, Laravel automatically releases a forced tool choice back to automatic selection so the model can write its final answer instead of looping forever.
+
+If a model hallucinates a tool name or emits malformed arguments, you can enable `repair_unknown_tools(true)` so unknown tool names become a recoverable tool error listing the available tools. For custom repair logic, such as mapping an alias or fixing a JSON shape, attach `repair_tool_call`:
+
+```rust
+let response = SupportAgent { tenant_id: 7 }
+    .prompt("Check order #42")
+    .repair_tool_call(|failed| async move {
+        if failed.tool_call.name == "get_order" {
+            let mut fixed = failed.tool_call;
+            fixed.name = "lookup_order".into();
+            return Ok(Some(fixed));
+        }
+
+        Ok(None)
+    })
+    .await?;
+```
+
+<a name="controlling-the-step-loop"></a>
+## Controlling the step loop
+
+Laravel runs every multi-step generation through a single step loop for both `.await` and `.stream()`. You can customize that loop in two ways: lightweight `prepare_step` and `stop_when` hooks for per-agent decisions, and reusable `Middleware` for cross-cutting concerns such as caching, budgets, guardrails, and telemetry. Both operate on the same `PendingStep` pipeline and compose together.
+
+<a name="preparing-steps-and-stop-conditions"></a>
+### Preparing steps and stop conditions
+
+Use `prepare_step` when you want to inspect completed steps and adjust the next step before it goes to the provider. For example, an agent might start on a cheaper model to gather facts with read-only tools and switch to a stronger model with no tools for the final answer:
+
+```rust
+use laravel::ai::{self, Agent, PendingStep, Stop};
+
+#[derive(Default)]
+pub struct ResearchAgent;
+
+#[ai::agent(model = "claude-haiku-4-5")]
+impl Agent for ResearchAgent {
+    fn instructions(&self) -> String {
+        "Gather facts first, then synthesize a clear report.".into()
+    }
+
+    fn stop_when(&self) -> Vec<Stop> {
+        vec![
+            Stop::after_steps(8),
+            Stop::on_token_budget(40_000),
+        ]
+    }
+
+    async fn prepare_step(&self, step: PendingStep) -> laravel::Result<PendingStep> {
+        if step.number >= 3 {
+            return Ok(step.with_model("claude-opus-4-6").clear_tools());
+        }
+
+        Ok(step)
+    }
+}
+```
+
+You may also attach `prepare_step` and `stop_when` on a single `PendingPrompt`, passing either one `Stop` condition or a list such as `.stop_when(Stop::on_tool_call("finish"))`. Available `Stop` constructors include `Stop::after_steps(n)`, `Stop::on_tool_call("name")`, `Stop::on_any_tool_call(["a", "b"])`, `Stop::on_token_budget(max_tokens)`, and `Stop::when(|ctx| ...)`. Inspect `response.stopped_by` afterwards to see whether the loop ended because of `StoppedBy::Model`, `StoppedBy::MaxSteps`, `StoppedBy::StopCondition`, `StoppedBy::Middleware`, `StoppedBy::Approval`, or `StoppedBy::ToolWithoutExecute`.
+
+<a name="pruning-conversation-history"></a>
+### Pruning conversation history
+
+Long tool-calling loops accumulate bulky tool outputs and reasoning blocks. Inside `prepare_step`, call `ai::prune_messages` to strip old reasoning or tool payloads while keeping every surviving tool call paired with its result, then pass those pruned messages to `with_messages` (for this step only) or `replace_history` (to carry the compacted history forward into later steps):
+
+```rust
+use laravel::ai::{self, Keep, PendingStep, Prune};
+
+async fn prepare_step(&self, step: PendingStep) -> laravel::Result<PendingStep> {
+    if step.messages().len() > 20 {
+        let pruned = ai::prune_messages(
+            step.messages(),
+            &Prune::default()
+                .reasoning(Keep::LastMessages(1))
+                .tool_calls(Keep::LastMessages(4)),
+        );
+
+        return Ok(step.replace_history(pruned));
+    }
+
+    Ok(step)
+}
+```
+
+<a name="step-middleware"></a>
+### Step middleware
+
+When you want to wrap the provider call itself, short-circuit it with a cached response, halt the loop early, or reuse one policy across several agents, implement `ai::Middleware`. Like HTTP middleware, each layer receives the `PendingStep` and a `Next` handle and returns a `StepResult`:
+
+```rust
+use laravel::ai::{Middleware, Next, PendingStep, StepResponse, StepResult};
+
+pub struct EnforceTokenBudget {
+    pub max_tokens: u64,
+}
+
+impl Middleware for EnforceTokenBudget {
+    async fn handle(&self, step: PendingStep, next: Next) -> laravel::Result<StepResult> {
+        if step.usage().total_tokens() >= self.max_tokens {
+            return Ok(StepResult::stop());
+        }
+
+        let result = next.run(step).await?;
+
+        Ok(result.on_complete(|response: &StepResponse| {
+            tracing::info!(
+                model = %response.model,
+                tokens = response.usage.total_tokens(),
+                "AI step completed"
+            );
+        }))
+    }
+}
+```
+
+Attach middleware on an agent through `#[ai::agent(middleware = [...])]` or `Agent::middleware`, or per call with `.middleware(EnforceTokenBudget { max_tokens: 50_000 })` (which accepts either a single middleware or `ai::middleware![...]`):
+
+```rust
+use laravel::ai::{self, Agent};
+
+#[ai::agent(
+    instructions = "You are a helpful support assistant.",
+    middleware = [EnforceTokenBudget { max_tokens: 50_000 }],
+)]
+pub struct BudgetedSupportAgent;
+```
+
+A middleware can return `next.run(step).await?` to proceed, `StepResult::respond(response)` to short-circuit the provider with a cached or synthetic step response, or `StepResult::stop()` to end the loop cleanly with `StoppedBy::Middleware`. Use `prepare_step` and `stop_when` for rules specific to one agent; reach for `Middleware` when you need to wrap the provider call, cache responses, or reuse one policy across agents.
+
+<a name="live-steering"></a>
+### Live steering
+
+To redirect an agent while it is still running (for example, when a user sends a follow-up message before a multi-step tool run finishes), create a steering pair with `ai::steering()` and attach the `Steering` receiver to the prompt:
+
+```rust
+use laravel::ai;
+
+let (steering, handle) = ai::steering();
+
+// Inject before the next step boundary, or queue after the current task finishes...
+let followup = handle.queue("Keep the final answer under three sentences.");
+
+let response = SupportAgent::default()
+    .prompt("Audit my last five invoices.")
+    .steering(steering)
+    .await?;
+
+let outcome = followup.await;
+```
+
+`handle.steer(message)` injects the message at the next step boundary once the current step's tools finish. `handle.queue(message)` waits until the model finishes its current task and then promotes the queued message into a new turn. Awaiting the returned future tells you whether the message was `SteeringOutcome::Delivered { step_number }` or `SteeringOutcome::NotDelivered` if the run ended first.
+
+<a name="tool-approvals"></a>
+## Tool approvals
+
+<a name="requiring-approval"></a>
+### Requiring approval
+
+Some tools perform irreversible actions, such as issuing a refund or deleting a record, and should pause for human confirmation before running. Add `approve` to `#[ai::tool]` to always gate the tool, or `approve = predicate` to require approval only when the arguments meet a condition:
+
+```rust
+use laravel::ai::{self, Approval};
+
+/// Issue a refund for an order.
+#[ai::tool(approve = requires_manager_approval)]
+async fn issue_refund(
+    agent: &BillingAgent,
+    order_id: u64,
+    amount_cents: u64,
+) -> laravel::Result<String> {
+    // Process the refund...
+    Ok(format!("Refunded {amount_cents} cents on order #{order_id}."))
+}
+
+fn requires_manager_approval(
+    _agent: &BillingAgent,
+    order_id: &u64,
+    amount_cents: &u64,
+) -> Option<Approval> {
+    (*amount_cents > 5_000).then(|| {
+        Approval::required(format!(
+            "Refund of ${:.2} on order #{order_id} exceeds the $50 limit.",
+            *amount_cents as f64 / 100.0
+        ))
+    })
+}
+```
+
+Predicate parameters receive shared references (`&u64`, `&String`) so checking approval never clones arguments. Returning `None` executes the tool immediately; returning `Some(Approval::required(..))` pauses the step loop without running the tool.
+
+<a name="resuming-after-approval"></a>
+### Resuming after approval
+
+When a gated tool is called, `prompt().await` resolves cleanly with `response.is_awaiting_approval() == true` and populates `response.pending_approvals`. Persist `response.messages` (or let [conversations](#conversations) persist them automatically), present the pending calls to your user, and resume the agent with `resume_approvals`:
+
+```rust
+use laravel::ai::Decisions;
+use serde_json::json;
+
+let paused = BillingAgent { account_id: 42 }
+    .prompt("Refund $120 on order #99.")
+    .await?;
+
+if paused.is_awaiting_approval() {
+    let call_id = &paused.pending_approvals[0].id;
+
+    // Approve as-is, edit arguments, or reject with a reason...
+    let decisions = Decisions::edit(call_id, json!({ "order_id": 99, "amount_cents": 5_000 }));
+
+    let final_response = BillingAgent { account_id: 42 }
+        .resume_approvals(paused.messages, decisions)
+        .await?;
+}
+```
+
+Use `Decisions::approve(id)`, `Decisions::approve_all()`, `Decisions::edit(id, args)`, `Decisions::reject(id, Some("reason".into()))`, or `Decisions::reject_all(None)`. A rejection with a reason continues the loop so the model can adjust its plan, while a bare rejection (`None`) stops cleanly without calling the model again. Submitting stale, missing, or unknown call IDs fails with a `409` `ApprovalMismatch` error.
+
+<a name="combining-approvals-with-workflows"></a>
+### Combining approvals with workflows
+
+Text-layer approvals compose directly with durable [workflows](workflows.md). Because `Response` and `Message` are `Serialize` and `Deserialize`, a workflow can run an agent inside an activity, pause on a durable signal if `response.is_awaiting_approval()`, and resume the agent inside the next activity once a reviewer approves hours or days later:
+
+```rust
+use laravel::ai::Decisions;
+use laravel::workflow::WorkflowContext;
+
+let paused = ctx.activity("draft_refund", || async {
+    BillingAgent { account_id }.prompt("Refund order #99").await
+}).await?;
+
+if paused.is_awaiting_approval() {
+    let decisions: Decisions = ctx.wait_for_signal("refund_approval").await?;
+
+    let final_response = ctx.activity("finish_refund", || async {
+        BillingAgent { account_id }
+            .resume_approvals(paused.messages, decisions)
+            .await
+    }).await?;
+}
+```
+
+<a name="streaming"></a>
+## Streaming
+
+<a name="http-streams"></a>
+### HTTP streams
+
+`PendingPrompt::stream()` returns a `Stream<T>` that implements `IntoResponse`, so you can return it directly from any route handler as server-sent events:
+
+```rust
+use laravel::ai::{self, Stream};
+use laravel::prelude::*;
+
+pub async fn chat(message: String) -> Stream<String> {
+    ai::agent("You are a helpful assistant.")
+        .prompt(message)
+        .stream()
+}
+```
+
+By default, Laravel emits named SSE events (`stream_start`, `text_delta`, `tool_call`, `tool_result`, `step_finish`, `finished`). To integrate with a frontend SDK without writing a custom parser, switch the wire format with `.vercel()` or `.ag_ui()`:
+
+```rust
+// Compatible with Vercel AI SDK `useChat` (sets `x-vercel-ai-ui-message-stream: v1`)...
+pub async fn vercel_chat(message: String) -> Stream<String> {
+    ai::agent("You are a helpful assistant.")
+        .prompt(message)
+        .stream()
+        .vercel()
+}
+
+// Compatible with AG-UI clients...
+pub async fn ag_ui_chat(message: String) -> Stream<String> {
+    ai::agent("You are a helpful assistant.")
+        .prompt(message)
+        .stream()
+        .ag_ui()
+}
+```
+
+When a browser disconnects mid-stream, Laravel drops the stream receiver and cancels the upstream provider request immediately so you stop paying for unused tokens.
+
+<a name="consuming-streams-in-rust"></a>
+### Consuming streams in Rust
+
+`Stream<T>` implements `futures_util::Stream<Item = laravel::Result<Event<T>>>`, so you can iterate over events in Rust, attach `on_finish` or `on_abort` callbacks, or call `.finish().await` to collect the final `Response<T>`:
+
+```rust
+use futures_util::StreamExt;
+use laravel::ai::{self, Event};
+
+let mut stream = ai::prompt("Write a haiku about Rust.")
+    .stream()
+    .on_finish(|response| async move {
+        tracing::info!(tokens = response.usage.total_tokens(), "stream finished");
+        Ok(())
+    });
+
+while let Some(event) = stream.next().await {
+    if let Event::TextDelta { delta, .. } = event? {
+        print!("{delta}");
+    }
+}
+```
+
+<a name="broadcasting-streams"></a>
+### Broadcasting streams
+
+To stream an agent's output from a [queued job](queues.md) to connected browsers over WebSockets, call `broadcast` with a [broadcast channel](broadcasting.md):
+
+```rust
+use laravel::ai;
+use laravel::broadcast::Channel;
+
+let response = ai::prompt("Generate the quarterly summary.")
+    .broadcast(Channel::private("reports.42")?)
+    .await?;
+```
+
+Each stream event is published immediately to the channel under its event name (such as `text_delta` and `finished`), and `broadcast` resolves to the final `Response<T>` once generation completes.
+
+<a name="conversations"></a>
+## Conversations
+
+To persist multi-turn chat history in your database automatically, create the `agent_conversations` and `agent_conversation_messages` tables by placing `laravel::ai::tables!()` in a [migration](migrations.md) file:
+
+```rust
+// database/migrations/0001_01_01_000004_create_agent_conversations_tables.rs
+laravel::ai::tables!();
+```
+
+Scope an agent or prompt to an owner by passing a [model](models.md) reference (or a `(type, id)` tuple such as `("users", user_id)`) to `for_user`. The first turn creates a new conversation and returns its ID on `response.conversation_id`, and subsequent turns pass that ID to `resume` (or `continue_conversation` on a `PendingPrompt`):
+
+```rust
+use laravel::ai::Agent;
+
+use crate::ai::agents::SupportAgent;
+use crate::models::User;
+
+pub async fn chat(user: &User) -> laravel::Result<String> {
+    // Start a new conversation for this user...
+    let first = SupportAgent::default()
+        .for_user(user)
+        .prompt("Hi, my name is Taylor.")
+        .await?;
+
+    let conversation_id = first.conversation_id.expect("conversation created");
+
+    // Continue the same conversation later...
+    let second = SupportAgent::default()
+        .for_user(user)
+        .resume(&conversation_id)
+        .prompt("What is my name?")
+        .await?;
+
+    Ok(second.output)
+}
+```
+
+Laravel verifies that the stored conversation's `(participant_type, participant_id)` matches the caller before loading any messages. If another user tries to resume someone else's conversation ID, Laravel aborts with `404 Not Found`.
+
+> [!NOTE]
+> Database-backed conversations require a database driver feature (such as `database-sqlite`, `database-postgres`, or `database-mysql`) alongside `ai`.
+
+<a name="events-and-tracing"></a>
+## Events and tracing
+
+Laravel dispatches typed [events](events.md) in `laravel::ai::events` across every agent run so you can log usage, bill tokens, or alert on failovers without adding middleware to every agent:
+
+- `AgentPrompted`: dispatched when an agent run finishes, carrying step count, total `Usage`, and `StoppedBy`.
+- `StepCompleted` and `StepFailed`: dispatched after each provider step succeeds or fails.
+- `ToolInvoked` and `ToolFailed`: dispatched after each tool finishes.
+- `ToolApprovalRequested`: dispatched whenever a run pauses awaiting approval.
+- `AgentFailedOver`: dispatched when a failover provider switches from one target to the next.
+
+Every run also emits `tracing` spans (`ai.prompt`, `ai.step`, and `ai.tool`) tagged with OpenTelemetry semantic attributes (`gen_ai.agent.name`, `gen_ai.system`, `gen_ai.request.model`, and `gen_ai.tool.name`). To export them, see the [tracing guide](tracing.md).
+
+<a name="testing"></a>
+## Testing
+
+Call `MyAgent::fake()` in your tests to replace real provider calls for that agent with deterministic replies and inspect what your application prompted. Multiple typed agent fakes can be active in the same test, and each stays active until its guard drops:
+
+```rust
+use laravel::ai::{Agent, Reply};
+use laravel::testing::prelude::*;
+use serde_json::json;
+
+use crate::ai::agents::SupportAgent;
+
+#[laravel::test]
+async fn support_agent_looks_up_orders() {
+    let fake = SupportAgent::fake()
+        .script([
+            Reply::call("lookup_order", json!({ "order_id": 42 })),
+            Reply::text("Order #42 is out for delivery."),
+        ])
+        .prevent_stray_prompts();
+
+    let response = SupportAgent::default()
+        .prompt("Where is order #42?")
+        .await
+        .unwrap();
+
+    assert_eq!(response.as_ref(), "Order #42 is out for delivery.");
+    fake.assert_prompted(|prompt| prompt.text().contains("#42"));
+    fake.assert_tool_called("lookup_order");
+}
+```
+
+Use `.reply(value)` for a single typed reply (including structured `Output` types), `.reply_with(|prompt| ...)` to compute replies dynamically, and `.script([...])` for multi-step sequences with `Reply::call`, `Reply::calls`, `Reply::text`, and `Reply::output`. Calling `.prevent_stray_prompts()` fails any prompt that does not have a scripted reply, keeping tests offline.
+
+When a test needs a single fake covering every agent in the application, call `ai::fake()` instead and pass the agent type to `.reply::<MyAgent>(...)`, `.script::<MyAgent>([...])`, and `.assert_prompted::<MyAgent>(...)`.

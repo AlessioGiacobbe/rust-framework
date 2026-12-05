@@ -30,6 +30,7 @@
     - [Templates](templates.md)
     - [Head Metadata](head.md)
 - ## Digging Deeper
+    - [AI](ai.md)
     - [Broadcasting](broadcasting.md)
     - [Cache](cache.md)
     - [Concurrency and Tasks](tasks.md)

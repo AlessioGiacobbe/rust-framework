@@ -177,6 +177,8 @@ pub(super) fn framework() -> Providers {
     providers.add(crate::feature::FeatureServiceProvider);
     #[cfg(feature = "search")]
     providers.add(crate::search::SearchServiceProvider);
+    #[cfg(feature = "ai")]
+    providers.add(crate::ai::AiServiceProvider);
     providers.add(super::providers::StorageServiceProvider);
     providers.add(super::providers::ClientServiceProvider);
     providers.add(super::providers::AuthServiceProvider);

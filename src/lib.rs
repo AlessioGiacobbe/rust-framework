@@ -82,6 +82,8 @@ extern crate self as laravel;
 ))]
 compile_error!("enable a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`");
 
+#[cfg(feature = "ai")]
+pub mod ai;
 pub mod auth;
 pub mod broadcast;
 pub mod cache;

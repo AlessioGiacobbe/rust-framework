@@ -81,6 +81,11 @@ path = "tests/testing_attribute.rs"
 name = "feature_names"
 path = "tests/feature_names.rs"
 
+[[test]]
+name = "ai"
+path = "tests/ai.rs"
+required-features = ["ai"]
+
 [features]
 default = ["inertia", "minijinja"]
 ## S3-compatible object storage, with the AWS default credential chain.
@@ -90,13 +95,13 @@ inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia", "laravel_database
 ## The built-in view engine: MiniJinja, for `.html` views in Jinja's syntax.
 minijinja = ["dep:minijinja", "laravel_http/minijinja", "laravel_feature/minijinja"]
 ## Named, lazy database connections: `laravel::db`. Enable it through a driver feature below.
-database = ["dep:sqlx", "dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database"]
+database = ["dep:sqlx", "dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database", "laravel_ai?/database"]
 ## SQLite database connections.
-database-sqlite = ["database", "sqlx/sqlite", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite"]
+database-sqlite = ["database", "sqlx/sqlite", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite", "laravel_ai?/database-sqlite"]
 ## PostgreSQL database connections.
-database-postgres = ["database", "sqlx/postgres", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres", "laravel_events/database-postgres", "laravel_notifications/database-postgres", "laravel_workflow/database-postgres", "laravel_schedule/database-postgres", "laravel_feature/database-postgres", "laravel_search?/database-postgres"]
+database-postgres = ["database", "sqlx/postgres", "laravel_core/database-postgres", "laravel_database/database-postgres", "laravel_cache/database-postgres", "laravel_http/database-postgres", "laravel_queue/database-postgres", "laravel_events/database-postgres", "laravel_notifications/database-postgres", "laravel_workflow/database-postgres", "laravel_schedule/database-postgres", "laravel_feature/database-postgres", "laravel_search?/database-postgres", "laravel_ai?/database-postgres"]
 ## MySQL and MariaDB database connections.
-database-mysql = ["database", "sqlx/mysql", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql"]
+database-mysql = ["database", "sqlx/mysql", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql", "laravel_ai?/database-mysql"]
 ## Named, lazy Redis connections: `laravel::redis`, and the `redis` cache store, session driver and queue driver.
 redis = ["laravel_redis/redis", "laravel_cache/redis", "laravel_http/redis", "laravel_queue/redis"]
 ## A local Reverb WebSocket server, which the `reverb:start` command runs.
@@ -107,6 +112,8 @@ sqs = ["dep:aws-sdk-sqs", "dep:aws-smithy-http-client", "laravel_queue/sqs", "la
 ses = ["laravel_queue/ses", "laravel_notifications/ses"]
 ## Full-text search over models: `laravel::search`, with the `database` engine. Enable a database driver feature too.
 search = ["dep:laravel_search", "database", "laravel-rust-model-macros/search"]
+## AI agents, text generation, structured output, tools, and streaming: `laravel::ai`.
+ai = ["dep:laravel_ai"]
 ## Export traces to OpenTelemetry over OTLP, configured by the standard `OTEL_*` variables.
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry", "laravel_core/opentelemetry", "laravel_client/opentelemetry", "laravel_http/opentelemetry", "laravel_queue/opentelemetry"]
 
@@ -123,6 +130,7 @@ laravel_cache.workspace = true
 laravel_redis.workspace = true
 laravel_reverb = { workspace = true, optional = true }
 laravel_search = { workspace = true, optional = true }
+laravel_ai = { workspace = true, optional = true }
 laravel_database.workspace = true
 laravel_console.workspace = true
 laravel_core.workspace = true
@@ -236,6 +244,7 @@ laravel_http = { package = "laravel-rust-http", path = "crates/http", version = 
 laravel_client = { package = "laravel-rust-client", path = "crates/client", version = "=0.2.0", default-features = false }
 laravel_cache = { package = "laravel-rust-cache", path = "crates/cache", version = "=0.2.0", default-features = false }
 laravel_search = { package = "laravel-rust-search", path = "crates/search", version = "=0.2.0", default-features = false }
+laravel_ai = { package = "laravel-rust-ai", path = "crates/ai", version = "=0.2.0", default-features = false }
 laravel_reverb = { package = "laravel-rust-reverb", path = "crates/reverb", version = "=0.2.0", default-features = false }
 laravel_redis = { package = "laravel-rust-redis", path = "crates/redis", version = "=0.2.0", default-features = false }
 laravel_database = { package = "laravel-rust-database", path = "crates/database", version = "=0.2.0", default-features = false }
@@ -248,6 +257,7 @@ laravel-rust-model-macros = { path = "macros/model", version = "=0.2.0" }
 laravel-rust-http-macros = { path = "macros/http", version = "=0.2.0" }
 laravel-rust-validation-macros = { path = "macros/validation", version = "=0.2.0" }
 laravel-rust-queue-macros = { path = "macros/queue", version = "=0.2.0" }
+laravel-rust-ai-macros = { path = "macros/ai", version = "=0.2.0" }
 
 aes = "0.9"
 aes-gcm = "0.11"

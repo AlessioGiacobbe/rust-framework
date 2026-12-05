@@ -1,0 +1,2155 @@
+//! End-to-end integration tests for `laravel::ai`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use futures_util::StreamExt;
+use laravel::ai::{
+    self, Agent, AnonymousAgent, Approval, Decisions, Event, FailedToolCall, Keep, Message, Middleware, Next,
+    PendingStep, Prune, Reply, Schema, StepEvent, StepRequest, StepResponse, StepResult, StepStream, Stop, StoppedBy,
+    TextProvider, Tool, ToolChoice, ToolContext, ToolOutput, Tools, Usage,
+};
+use laravel::broadcast::Channel;
+use laravel::config::ai::{Ai, Anthropic, LaravelCloud, OpenAi, OpenAiCompatible, ProviderConfig};
+use laravel::container::Inject;
+use laravel::http::{StatusCode, client};
+use laravel::testing::MakesHttpRequests;
+use laravel::{Application, Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+fn test_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .create()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Prompts, agents, fakes, and structured output
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SupportAgent {
+    tenant_id: u64,
+}
+
+#[ai::agent(model = "claude-sonnet-4-5", max_steps = 8)]
+impl Agent for SupportAgent {
+    fn instructions(&self) -> String {
+        format!("You help customers for tenant {}.", self.tenant_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Schema)]
+struct TicketTriage {
+    /// Priority bucket for the ticket.
+    priority: Priority,
+    /// Confidence score between 0 and 100.
+    #[validate(min = 0, max = 100)]
+    confidence: u8,
+    /// Short human-readable summary.
+    #[validate(min_length = 3, max_length = 120)]
+    summary: String,
+    /// Optional assignee handle.
+    assignee: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Schema)]
+#[serde(rename_all = "snake_case")]
+enum Priority {
+    Low,
+    Normal,
+    Urgent,
+}
+
+#[derive(Default)]
+struct TriageAgent;
+
+#[ai::agent]
+impl Agent for TriageAgent {
+    type Output = TicketTriage;
+
+    fn instructions(&self) -> String {
+        "Classify incoming support tickets.".into()
+    }
+}
+
+#[tokio::test]
+async fn one_off_prompt_and_agent_fake_assertions() {
+    let app = test_app();
+    app.scope(async || {
+        let fake = ai::fake()
+            .reply::<AnonymousAgent>("First reply.")
+            .reply::<SupportAgent>("Order #42 ships tomorrow.");
+
+        let one_off = ai::prompt("Say hi").await.unwrap();
+        assert_eq!(one_off.output, "First reply.");
+
+        let agent = SupportAgent { tenant_id: 7 };
+        let reply = agent.prompt("Where is order #42?").await.unwrap();
+        assert_eq!(reply.output, "Order #42 ships tomorrow.");
+        assert_eq!(reply.model, "claude-sonnet-4-5");
+
+        fake.assert_prompted_times::<AnonymousAgent>(1);
+        fake.assert_prompted_times::<SupportAgent>(1);
+        fake.assert_prompted::<SupportAgent>(|p| p.text().contains("#42"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fake_prevent_stray_prompts_rejects_unscripted_agents() {
+    let app = test_app();
+    app.scope(async || {
+        let _fake = ai::fake().prevent_stray_prompts();
+        let err = SupportAgent::default().prompt("Unexpected").await.unwrap_err();
+        assert!(err.to_string().contains("stray"), "unexpected error: {err}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn structured_output_schema_validation_and_retry_once() {
+    // Verify generated JSON Schema shape first...
+    let schema = TicketTriage::schema();
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["confidence"]["minimum"], 0);
+    assert_eq!(schema["properties"]["confidence"]["maximum"], 100);
+    assert_eq!(schema["properties"]["summary"]["minLength"], 3);
+    assert_eq!(
+        schema["properties"]["priority"]["enum"],
+        json!(["low", "normal", "urgent"])
+    );
+    let required = schema["required"].as_array().unwrap();
+    assert!(required.contains(&json!("priority")));
+    assert!(required.contains(&json!("confidence")));
+    assert!(required.contains(&json!("summary")));
+    assert!(!required.contains(&json!("assignee")));
+
+    let app = test_app();
+    app.scope(async || {
+        // Step 0 returns invalid confidence (250 > max 100); loop retries once and succeeds on step 1...
+        let _fake = ai::fake().script::<TriageAgent>([
+            Reply::text(r#"{"priority":"urgent","confidence":250,"summary":"Outage"}"#),
+            Reply::text(
+                "```json\n{\"priority\":\"urgent\",\"confidence\":95,\"summary\":\"Database outage\",\"assignee\":\"oncall\"}\n```",
+            ),
+        ]);
+
+        let response = TriageAgent.prompt("Prod DB is down").await.unwrap();
+        assert_eq!(response.steps.len(), 2);
+        assert_eq!(
+            response.output,
+            TicketTriage {
+                priority: Priority::Urgent,
+                confidence: 95,
+                summary: "Database outage".into(),
+                assignee: Some("oncall".into()),
+            }
+        );
+
+        // When both initial and retry responses are invalid, returns `InvalidOutput`...
+        let _fake2 = ai::fake().script::<TriageAgent>([
+            Reply::text(r#"{"priority":"urgent","confidence":200,"summary":"x"}"#),
+            Reply::text("still not json"),
+        ]);
+        let err = TriageAgent.prompt("Broken").await.unwrap_err();
+        assert!(err.is::<ai::InvalidOutput>(), "expected InvalidOutput, got: {err}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ad_hoc_agent_with_structured_output() {
+    let app = test_app();
+    app.scope(async || {
+        let _fake = ai::fake().script::<AnonymousAgent<TicketTriage>>([Reply::output(TicketTriage {
+            priority: Priority::Normal,
+            confidence: 80,
+            summary: "Billing question".into(),
+            assignee: None,
+        })]);
+
+        let response = ai::agent("Classify tickets.")
+            .output::<TicketTriage>()
+            .prompt("How do I update my card?")
+            .await
+            .unwrap();
+        assert_eq!(response.output.priority, Priority::Normal);
+        assert_eq!(response.output.confidence, 80);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Tools: #[tool], agent binding, DI, concurrency, errors, repair, client tools
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct BillingService {
+    prefix: String,
+}
+
+#[derive(Default)]
+struct OpsAgent {
+    tenant: String,
+    counter: Arc<AtomicUsize>,
+}
+
+/// Look up an order by ID.
+#[ai::tool]
+async fn lookup_order(
+    agent: &OpsAgent,
+    billing: Inject<BillingService>,
+    ctx: ToolContext,
+    /// Order number to inspect.
+    #[validate(min = 1)]
+    order_id: u64,
+    /// Optional note.
+    note: Option<String>,
+) -> Result<Value> {
+    agent.counter.fetch_add(1, Ordering::SeqCst);
+    ctx.emit_preliminary(ToolOutput::text(format!("Checking order {order_id}...")));
+    Ok(json!({
+        "tenant": agent.tenant,
+        "prefix": billing.prefix,
+        "order_id": order_id,
+        "note": note,
+        "step": ctx.step_number,
+    }))
+}
+
+/// Fail with either a 404 (visible to model) or 500 (masked from model).
+#[ai::tool]
+async fn flaky_tool(mode: String) -> Result<String> {
+    if mode == "client" {
+        return Err(laravel::abort_with(404, "Order #999 does not exist."));
+    }
+    Err(Error::msg("internal postgres password leaked"))
+}
+
+/// Runs sequentially so concurrent calls cannot interleave.
+#[ai::tool(sequential)]
+async fn sequential_counter(agent: &OpsAgent, label: String) -> Result<String> {
+    let n = agent.counter.fetch_add(1, Ordering::SeqCst);
+    Ok(format!("{label}:{n}"))
+}
+
+#[ai::agent]
+impl Agent for OpsAgent {
+    fn instructions(&self) -> String {
+        "Operate customer orders.".into()
+    }
+
+    fn tools(&self) -> Tools<Self> {
+        ai::tools![lookup_order, flaky_tool, sequential_counter]
+    }
+}
+
+#[tokio::test]
+async fn tool_binding_injection_safe_errors_and_direct_call() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .with_services(|app| {
+            app.instance(BillingService { prefix: "INV".into() });
+        })
+        .create();
+
+    app.scope(async || {
+        let agent = OpsAgent {
+            tenant: "acme".into(),
+            counter: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // Direct unit-test invocation of a `#[tool]` function without touching any model!
+        let direct = lookup_order(
+            &agent,
+            Inject::from(Arc::new(BillingService {
+                prefix: "DIRECT".into(),
+            })),
+            ToolContext::default(),
+            42,
+            Some("rush".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(direct["tenant"], "acme");
+        assert_eq!(direct["prefix"], "DIRECT");
+        assert_eq!(direct["order_id"], 42);
+
+        // Full multi-step tool loop with parallel calls + safe error handling...
+        let fake = ai::fake().script::<OpsAgent>([
+            Reply::calls(vec![
+                ("lookup_order".into(), json!({ "order_id": 7 })),
+                ("flaky_tool".into(), json!({ "mode": "client" })),
+                ("flaky_tool".into(), json!({ "mode": "server" })),
+            ]),
+            Reply::text("Checked order 7 and handled errors."),
+        ]);
+
+        let response = agent.prompt("Check order 7").await.unwrap();
+        assert_eq!(response.output, "Checked order 7 and handled errors.");
+        assert_eq!(response.steps.len(), 2);
+
+        let results = &response.steps[0].tool_results;
+        assert_eq!(results.len(), 3);
+        assert!(!results[0].failed);
+        assert!(results[0].output.as_text().contains("\"prefix\":\"INV\""));
+        // 4xx message is shown to the model...
+        assert!(results[1].failed);
+        assert_eq!(results[1].output.as_text(), "Order #999 does not exist.");
+        // 5xx internal error is masked from the model...
+        assert!(results[2].failed);
+        assert_eq!(results[2].output.as_text(), "The tool call failed.");
+
+        fake.assert_tool_called::<OpsAgent>("lookup_order");
+        fake.assert_tool_called::<OpsAgent>("flaky_tool");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tool_choice_auto_releases_after_step_zero_and_repair_works() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .with_services(|s| {
+            s.instance(BillingService { prefix: "B".into() });
+        })
+        .create();
+
+    app.scope(async || {
+        let seen_choices = Arc::new(std::sync::Mutex::new(Vec::<Option<ToolChoice>>::new()));
+        let seen_clone = Arc::clone(&seen_choices);
+
+        let _fake = ai::fake().script::<OpsAgent>([
+            Reply::call("lokuup_order", json!({ "order_id": 10 })),
+            Reply::text("Repaired and done."),
+        ]);
+
+        let agent = OpsAgent {
+            tenant: "acme".into(),
+            counter: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let response = agent
+            .prompt("Check order 10")
+            .tool_choice(ToolChoice::Required)
+            .prepare_step(move |step| {
+                seen_clone.lock().unwrap().push(step.tool_choice.clone());
+                async move { Ok(step) }
+            })
+            .repair_tool_call(|failed: FailedToolCall| async move {
+                if failed.tool_call.name == "lokuup_order" {
+                    let mut fixed = failed.tool_call;
+                    fixed.name = "lookup_order".into();
+                    return Ok(Some(fixed));
+                }
+                Ok(None)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(response.output, "Repaired and done.");
+        let recorded = seen_choices.lock().unwrap();
+        assert_eq!(recorded.as_slice(), &[Some(ToolChoice::Required), None]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn client_tool_without_execute_pauses_loop() {
+    let app = test_app();
+    app.scope(async || {
+        let _fake = ai::fake().script::<AnonymousAgent>([Reply::call("open_modal", json!({ "title": "Confirm" }))]);
+
+        let client_tool = Tool::client(
+            "open_modal",
+            "Open a confirmation modal in the browser.",
+            json!({ "type": "object", "properties": { "title": { "type": "string" } } }),
+        );
+
+        let response = ai::agent("Use client tools.")
+            .tools(Tools::new().with(client_tool))
+            .prompt("Ask user to confirm")
+            .await
+            .unwrap();
+
+        assert_eq!(response.stopped_by, StoppedBy::ToolWithoutExecute);
+        assert_eq!(response.steps.len(), 1);
+        assert_eq!(response.steps[0].tool_calls[0].name, "open_modal");
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Loop customization: prepare_step, StepMiddleware, Stop, prune_messages
+// ---------------------------------------------------------------------------
+
+struct ShortCircuitCache {
+    cached_reply: String,
+    completed: Arc<AtomicUsize>,
+}
+
+impl Middleware for ShortCircuitCache {
+    async fn handle(&self, step: PendingStep, next: Next) -> Result<StepResult> {
+        if step.number == 0 && !self.cached_reply.is_empty() {
+            let mut resp = StepResponse::text(self.cached_reply.clone(), &step.provider, &step.model);
+            resp.usage = Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Usage::default()
+            };
+            let completed = Arc::clone(&self.completed);
+            return Ok(StepResult::respond(resp).on_complete(move |_| {
+                completed.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        next.run(step).await
+    }
+}
+
+struct HaltOnStepOne;
+
+impl Middleware for HaltOnStepOne {
+    async fn handle(&self, step: PendingStep, next: Next) -> Result<StepResult> {
+        if step.number >= 1 {
+            return Ok(StepResult::stop());
+        }
+        next.run(step).await
+    }
+}
+
+#[tokio::test]
+async fn step_middleware_respond_stop_and_prepare_step_replace_history() {
+    let app = test_app();
+    app.scope(async || {
+        // 1. Short-circuit cache middleware avoids calling provider and fires on_complete...
+        let completed = Arc::new(AtomicUsize::new(0));
+        let _fake = ai::fake().script::<AnonymousAgent>([Reply::text("SHOULD NOT BE CALLED")]);
+        let response = ai::prompt("Cached question")
+            .middleware(ai::middleware![ShortCircuitCache {
+                cached_reply: "From cache!".into(),
+                completed: Arc::clone(&completed),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(response.output, "From cache!");
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+
+        // 2. Halt middleware stops loop cleanly with `StoppedBy::Middleware`...
+        let _fake = ai::fake().script::<AnonymousAgent>([
+            Reply::call("echo", json!({ "text": "hi" })),
+            Reply::text("Never reached"),
+        ]);
+        let echo = Tool::dynamic(
+            "echo",
+            "Echo text.",
+            json!({ "type": "object", "properties": { "text": { "type": "string" } } }),
+            |_ctx, args| async move { Ok(ToolOutput::Text(args["text"].as_str().unwrap_or("").into())) },
+        );
+        let halted = ai::agent("Test halting.")
+            .tools(Tools::new().with(echo))
+            .middleware(ai::middleware![HaltOnStepOne])
+            .prompt("Run echo")
+            .await
+            .unwrap();
+        assert_eq!(halted.stopped_by, StoppedBy::Middleware);
+        assert_eq!(halted.steps.len(), 1);
+
+        // 3. `prepare_step` dynamically swaps model and carries forward `replace_history`...
+        let echo2 = Tool::dynamic(
+            "echo",
+            "Echo text.",
+            json!({ "type": "object", "properties": { "text": { "type": "string" } } }),
+            |_ctx, args| async move { Ok(ToolOutput::Text(args["text"].as_str().unwrap_or("").into())) },
+        );
+        let _fake = ai::fake().script::<AnonymousAgent>([
+            Reply::call("echo", json!({ "text": "one" })),
+            Reply::text("Done with upgraded model."),
+        ]);
+        let upgraded = ai::agent("Test prepare_step.")
+            .tools(Tools::new().with(echo2))
+            .prepare_step(|mut step| async move {
+                if step.number >= 1 {
+                    step = step.with_model("claude-opus-4-6");
+                    let pruned = ai::prune_messages(&step.messages, &Prune::default().tool_calls(Keep::None));
+                    step = step.replace_history(pruned);
+                }
+                Ok(step)
+            })
+            .prompt("Start")
+            .await
+            .unwrap();
+        assert_eq!(upgraded.model, "claude-opus-4-6");
+        assert_eq!(upgraded.output, "Done with upgraded model.");
+        assert!(upgraded.messages.iter().all(|m| m.tool_calls().next().is_none()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn declarative_stop_conditions_set_stopped_by() {
+    let app = test_app();
+    app.scope(async || {
+        let echo = Tool::dynamic(
+            "done_tool",
+            "Signal completion.",
+            json!({ "type": "object" }),
+            |_ctx, _args| async move { Ok(ToolOutput::Text("finished".into())) },
+        );
+
+        let _fake = ai::fake().script::<AnonymousAgent>([
+            Reply::call("done_tool", json!({})),
+            Reply::text("Should not run step 1"),
+        ]);
+
+        let response = ai::agent("Stop on tool.")
+            .tools(Tools::new().with(echo))
+            .stop_when([Stop::on_tool_call("done_tool")])
+            .prompt("Go")
+            .await
+            .unwrap();
+
+        assert_eq!(response.stopped_by, StoppedBy::StopCondition);
+        assert_eq!(response.steps.len(), 1);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Tool approvals: pause, approve, edit, reject, mismatch 409
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RefundAgent {
+    threshold_cents: u64,
+    refunded: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+}
+
+/// Issue a customer refund.
+#[ai::tool(approve = needs_refund_approval)]
+async fn issue_refund(agent: &RefundAgent, order_id: u64, amount_cents: u64) -> Result<String> {
+    agent.refunded.lock().unwrap().push((order_id, amount_cents));
+    Ok(format!("Refunded {amount_cents} cents for order #{order_id}."))
+}
+
+fn needs_refund_approval(agent: &RefundAgent, order_id: &u64, amount_cents: &u64) -> Option<Approval> {
+    (*amount_cents > agent.threshold_cents).then(|| {
+        Approval::required(format!(
+            "Refund of ${:.2} on order #{order_id} requires approval",
+            *amount_cents as f64 / 100.0
+        ))
+    })
+}
+
+#[ai::agent]
+impl Agent for RefundAgent {
+    fn instructions(&self) -> String {
+        "Handle refunds.".into()
+    }
+
+    fn tools(&self) -> Tools<Self> {
+        ai::tools![issue_refund]
+    }
+}
+
+#[tokio::test]
+async fn tool_approvals_pause_edit_reject_and_mismatch() {
+    let app = test_app();
+    app.scope(async || {
+        let refunded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let make_agent = || RefundAgent {
+            threshold_cents: 5_000,
+            refunded: Arc::clone(&refunded),
+        };
+
+        // Turn 1: model requests $120 refund -> pauses for approval!
+        let _fake = ai::fake().script::<RefundAgent>([Reply::call(
+            "issue_refund",
+            json!({ "order_id": 42, "amount_cents": 12_000 }),
+        )]);
+        let paused = make_agent().prompt("Refund $120 on order #42").await.unwrap();
+        assert_eq!(paused.stopped_by, StoppedBy::Approval);
+        assert!(paused.is_awaiting_approval());
+        assert_eq!(paused.pending_approvals.len(), 1);
+        let call_id = paused.pending_approvals[0].id.clone();
+        assert!(
+            paused.pending_approvals[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("$120.00")
+        );
+        assert!(refunded.lock().unwrap().is_empty());
+
+        // Stale/wrong approval ID fails with 409 ApprovalMismatch...
+        let err = make_agent()
+            .resume_approvals(paused.messages.clone(), Decisions::approve("wrong_id"))
+            .await
+            .unwrap_err();
+        assert!(err.is::<ai::ApprovalMismatch>());
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+
+        // Turn 2: operator approves with EDITED amount ($50)...
+        let _fake = ai::fake().script::<RefundAgent>([Reply::text("Issued the edited $50 refund.")]);
+        let resumed = make_agent()
+            .resume_approvals(
+                paused.messages.clone(),
+                Decisions::edit(&call_id, json!({ "order_id": 42, "amount_cents": 5_000 })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.stopped_by, StoppedBy::Model);
+        assert_eq!(resumed.output, "Issued the edited $50 refund.");
+        assert_eq!(*refunded.lock().unwrap(), vec![(42, 5_000)]);
+
+        // Bare rejection stops cleanly without invoking the model again...
+        let _fake = ai::fake().prevent_stray_prompts();
+        let rejected = make_agent()
+            .resume_approvals(paused.messages, Decisions::reject_all(None))
+            .await
+            .unwrap();
+        assert_eq!(rejected.stopped_by, StoppedBy::Model);
+        assert!(
+            rejected
+                .messages
+                .last()
+                .unwrap()
+                .tool_results_iter()
+                .next()
+                .unwrap()
+                .denied
+        );
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Steering
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn live_steering_delivers_queued_followup_task() {
+    let app = test_app();
+    app.scope(async || {
+        let (steering, handle) = ai::steering();
+        let queued = handle.queue("Also summarize in French.");
+        let _fake =
+            ai::fake().script::<AnonymousAgent>([Reply::text("English summary."), Reply::text("Résumé en français.")]);
+
+        let response = ai::prompt("Summarize this.").steering(steering).await.unwrap();
+
+        assert_eq!(response.steps.len(), 2);
+        assert_eq!(response.output, "Résumé en français.");
+        assert_eq!(queued.await, ai::SteeringOutcome::Delivered { step_number: 1 });
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Streaming: Event<T>, SSE, Vercel UI stream, AG-UI, and broadcast
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn streaming_events_sse_vercel_ag_ui_and_broadcast() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/sse", async || ai::prompt("Hi").stream());
+                route.get("/vercel", async || ai::prompt("Hi").stream().vercel());
+                route.get("/agui", async || ai::prompt("Hi").stream().ag_ui());
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Direct Rust stream consumption + `on_finish`...
+        let finished_text = Arc::new(std::sync::Mutex::new(String::new()));
+        let finished_clone = Arc::clone(&finished_text);
+
+        let _fake = ai::fake().script::<AnonymousAgent>([Reply::text("Hello streamed world!")]);
+        let mut stream = ai::prompt("Hi").stream().on_finish(move |resp| {
+            let finished_clone = Arc::clone(&finished_clone);
+            async move {
+                *finished_clone.lock().unwrap() = resp.output;
+                Ok(())
+            }
+        });
+
+        let mut deltas = String::new();
+        while let Some(event) = stream.next().await {
+            if let Event::TextDelta { delta, .. } = event.unwrap() {
+                deltas.push_str(&delta);
+            }
+        }
+        assert_eq!(deltas, "Hello streamed world!");
+
+        // 2. Broadcast stream events to a channel...
+        let broadcast_fake = laravel::broadcast::fake();
+        let _fake = ai::fake().script::<AnonymousAgent>([Reply::text("Live broadcast")]);
+        let resp = ai::prompt("Go")
+            .broadcast(Channel::private("chat.42").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.output, "Live broadcast");
+        assert!(!broadcast_fake.broadcast_named("text_delta").is_empty());
+    })
+    .await;
+
+    // 3. HTTP SSE endpoints (Laravel default, Vercel AI SDK v1, AG-UI)...
+    app.scope(async || {
+        let _fake = ai::fake()
+            .reply::<AnonymousAgent>("Laravel SSE")
+            .reply::<AnonymousAgent>("Vercel stream")
+            .reply::<AnonymousAgent>("AG-UI stream");
+
+        let sse_res = app.get("/sse").await;
+        sse_res.assert_ok();
+        let sse_body = sse_res.text();
+        assert!(sse_body.contains("event: text_delta"), "body: {sse_body}");
+        assert!(sse_body.contains("Laravel SSE"), "body: {sse_body}");
+
+        let vercel_res = app.get("/vercel").await;
+        vercel_res.assert_ok();
+        vercel_res.assert_header("x-vercel-ai-ui-message-stream", "v1");
+        let vercel_body = vercel_res.text();
+        assert!(vercel_body.contains("\"type\":\"text-delta\""), "body: {vercel_body}");
+        assert!(vercel_body.contains("Vercel stream"), "body: {vercel_body}");
+        assert!(vercel_body.contains("data: [DONE]"), "body: {vercel_body}");
+
+        let agui_res = app.get("/agui").await;
+        agui_res.assert_ok();
+        let agui_body = agui_res.text();
+        assert!(agui_body.contains("RUN_STARTED"), "body: {agui_body}");
+        assert!(agui_body.contains("TEXT_MESSAGE_CONTENT"), "body: {agui_body}");
+        assert!(agui_body.contains("AG-UI stream"), "body: {agui_body}");
+        assert!(agui_body.contains("RUN_FINISHED"), "body: {agui_body}");
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Wire-level provider adapters (Anthropic, OpenAI, OpenAI-compatible), failover & custom driver
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn anthropic_wire_adapter_sends_expected_request_and_parses_json_and_sse() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            let mut ai_cfg = Ai::default();
+            let anthropic = Anthropic {
+                api_key: Some("sk-ant-test".into()),
+                base_url: "https://api.anthropic.test/v1".into(),
+                ..Default::default()
+            };
+            ai_cfg.add_provider("anthropic", anthropic);
+            config.set(ai_cfg);
+        })
+        .create();
+
+    app.scope(async || {
+        let json_payload = json!({
+            "id": "msg_1",
+            "model": "claude-sonnet-4-5",
+            "content": [{ "type": "text", "text": "Hello from Anthropic JSON!" }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 12, "output_tokens": 4 }
+        });
+        let sse_payload = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello from Anthropic SSE!\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let http_fake = client::fake()
+            .with(
+                "https://api.anthropic.test/v1/messages",
+                client::sequence()
+                    .push(client::response().json(&json_payload))
+                    .push(client::response().body(sse_payload)),
+            )
+            .prevent_stray_requests();
+
+        let response = ai::agent("Be helpful.")
+            .provider("anthropic")
+            .prompt("Say hi")
+            .await
+            .unwrap();
+        assert_eq!(response.output, "Hello from Anthropic JSON!");
+        assert_eq!(response.usage.input_tokens, 12);
+        assert_eq!(response.usage.output_tokens, 4);
+
+        let streamed = ai::agent("Be helpful.")
+            .provider("anthropic")
+            .prompt("Stream hi")
+            .stream()
+            .finish()
+            .await
+            .unwrap();
+        assert_eq!(streamed.output, "Hello from Anthropic SSE!");
+        assert_eq!(streamed.usage.input_tokens, 10);
+        assert_eq!(streamed.usage.output_tokens, 5);
+
+        let sent = http_fake.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].header("x-api-key"), Some("sk-ant-test"));
+        assert_eq!(sent[0].header("anthropic-version"), Some("2023-06-01"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn openai_responses_wire_adapter_and_provider_failover() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            let mut ai_cfg = Ai {
+                default: "resilient".into(),
+                ..Default::default()
+            };
+            let openai = OpenAi {
+                api_key: Some("sk-openai-test".into()),
+                base_url: "https://api.openai.test/v1".into(),
+                ..Default::default()
+            };
+            ai_cfg.add_provider("openai", openai);
+            ai_cfg.add_provider(
+                "local",
+                OpenAiCompatible::new("https://local.llm.test/v1").default_model("llama-3.3"),
+            );
+            ai_cfg.add_provider("resilient", ProviderConfig::failover(["openai", "local"]));
+            config.set(ai_cfg);
+        })
+        .create();
+
+    app.scope(async || {
+        let local_json = json!({
+            "id": "chatcmpl-1",
+            "model": "llama-3.3",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Fallback worked!" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 3 }
+        });
+
+        let local_sse = concat!(
+            "data: {\"id\":\"chatcmpl-2\",\"model\":\"llama-3.3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Streamed fallback!\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-2\",\"model\":\"llama-3.3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n",
+        );
+
+        // OpenAI returns 429 rate-limit -> automatically fails over to OpenAI-compatible `local`!
+        let _http_fake = client::fake()
+            .with(
+                "https://api.openai.test/v1/responses",
+                client::response()
+                    .status(429)
+                    .body(r#"{"error":{"message":"rate limit"}}"#),
+            )
+            .with(
+                "https://local.llm.test/v1/chat/completions",
+                client::sequence()
+                    .push(client::response().json(&local_json))
+                    .push(client::response().body(local_sse)),
+            )
+            .prevent_stray_requests();
+
+        let response = ai::prompt("Test failover").await.unwrap();
+        assert_eq!(response.output, "Fallback worked!");
+        assert_eq!(response.provider, "local");
+        assert_eq!(response.usage.input_tokens, 5);
+        assert_eq!(response.usage.output_tokens, 3);
+
+        let streamed = ai::prompt("Test streaming failover")
+            .stream()
+            .finish()
+            .await
+            .unwrap();
+        assert_eq!(streamed.output, "Streamed fallback!");
+        assert_eq!(streamed.provider, "local");
+        assert_eq!(streamed.usage.input_tokens, 6);
+        assert_eq!(streamed.usage.output_tokens, 4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn laravel_cloud_gateway_routes_anthropic_and_open_responses_and_enforces_rules() {
+    use laravel::ai::{Attachment, ProviderOptions, ReplayBlock};
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            let mut ai_cfg = Ai::default();
+            // Intentionally include `/v1/anthropic/v1` suffix to verify root URL normalization...
+            ai_cfg.add_provider(
+                "laravel-cloud",
+                LaravelCloud::default()
+                    .api_key("lc-gw-secret")
+                    .url("https://gateway.laravel.test/v1/anthropic/v1")
+                    .header("X-Custom-Tenant", "acme"),
+            );
+            ai_cfg.add_provider(
+                "backup",
+                OpenAiCompatible::new("https://backup.llm.test/v1").default_model("llama-3.3"),
+            );
+            ai_cfg.add_provider("cloud-failover", ProviderConfig::failover(["laravel-cloud", "backup"]));
+            config.set(ai_cfg);
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Claude model routes to `/v1/anthropic/v1/messages` with Bearer auth, strips `anthropic/`
+        //    on the wire, restores catalog model ID on response, and filters Open Responses replay blocks...
+        let anthropic_json = json!({
+            "id": "msg_lc_1",
+            "model": "arn:aws:bedrock:us-east-1::inference-profile/us.anthropic.claude-sonnet-5",
+            "content": [{ "type": "text", "text": "Hello via Cloud Anthropic!" }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 11, "output_tokens": 6 }
+        });
+
+        let openai_tool_step = json!({
+            "id": "resp_lc_1",
+            "model": "openai/gpt-5",
+            "status": "completed",
+            "output": [{
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_lc_1",
+                "name": "ping",
+                "arguments": "{}"
+            }],
+            "usage": { "input_tokens": 10, "output_tokens": 4 }
+        });
+        let openai_final_step = json!({
+            "id": "resp_lc_2",
+            "model": "openai/gpt-5",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Hello via Cloud Open Responses!" }]
+            }],
+            "usage": { "input_tokens": 14, "output_tokens": 6 }
+        });
+
+        let http_fake = client::fake()
+            .with(
+                "https://gateway.laravel.test/v1/anthropic/v1/messages",
+                client::response().json(&anthropic_json),
+            )
+            .with(
+                "https://gateway.laravel.test/v1/openai/v1/responses",
+                client::sequence()
+                    .push(client::response().json(&openai_tool_step))
+                    .push(client::response().json(&openai_final_step)),
+            )
+            .prevent_stray_requests();
+
+        let mut prior_openai_msg = Message::assistant("Previous OpenAI turn");
+        prior_openai_msg.replay_provider = Some("laravel-cloud".into());
+        prior_openai_msg
+            .replay_blocks
+            .push(ReplayBlock::new(json!({ "type": "reasoning", "summary": [] })));
+
+        let claude_resp = ai::agent("Be concise.")
+            .provider("laravel-cloud")
+            .model("anthropic/claude-sonnet-5")
+            .messages(vec![prior_openai_msg])
+            .provider_options(
+                ProviderOptions::new()
+                    .set("anthropic", "metadata", json!({ "user_id": "u1" }))
+                    .set("laravel-cloud", "metadata", json!({ "user_id": "override" })),
+            )
+            .prompt("Hi Claude")
+            .await
+            .unwrap();
+        assert_eq!(claude_resp.output, "Hello via Cloud Anthropic!");
+        // Catalog model ID preserved even though upstream answered with a Bedrock ARN...
+        assert_eq!(claude_resp.model, "anthropic/claude-sonnet-5");
+
+        // 2. Non-Claude model routes to `/v1/openai/v1/responses`, stateless across tool steps
+        //    (no `previous_response_id`), and filters Anthropic `thinking` replay blocks...
+        let mut prior_anthropic_msg = Message::assistant("Previous Claude turn");
+        prior_anthropic_msg.replay_provider = Some("laravel-cloud".into());
+        prior_anthropic_msg.replay_blocks.push(ReplayBlock::new(json!({
+            "type": "thinking",
+            "thinking": "internal thought",
+            "signature": "sig_1"
+        })));
+
+        let ping = Tool::dynamic("ping", "Ping.", json!({ "type": "object" }), |_ctx, _args| async move {
+            Ok(ToolOutput::Text("pong".into()))
+        });
+
+        let gpt_resp = ai::agent("Be concise.")
+            .provider("laravel-cloud")
+            .model("openai/gpt-5")
+            .messages(vec![prior_anthropic_msg])
+            .tool(ping)
+            .prompt("Hi GPT")
+            .await
+            .unwrap();
+        assert_eq!(gpt_resp.output, "Hello via Cloud Open Responses!");
+        assert_eq!(gpt_resp.steps.len(), 2);
+
+        let sent = http_fake.sent();
+        assert_eq!(sent.len(), 3);
+
+        // Verify Anthropic wire request: Bearer auth (not x-api-key), stripped model, merged options,
+        // and Open Responses `reasoning` replay block filtered out...
+        assert_eq!(sent[0].header("authorization"), Some("Bearer lc-gw-secret"));
+        assert_eq!(sent[0].header("x-api-key"), None);
+        assert_eq!(sent[0].header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(sent[0].header("x-custom-tenant"), Some("acme"));
+        let ant_body: Value = serde_json::from_slice(sent[0].body()).unwrap();
+        assert_eq!(ant_body["model"], "claude-sonnet-5");
+        assert_eq!(ant_body["metadata"]["user_id"], "override");
+        assert!(
+            !ant_body["messages"].to_string().contains("\"reasoning\""),
+            "expected Open Responses replay blocks to be filtered out for Anthropic"
+        );
+
+        // Verify Open Responses wire requests: Bearer auth, stateless (no `previous_response_id`),
+        // and Anthropic `thinking` replay block filtered out...
+        assert_eq!(sent[1].header("authorization"), Some("Bearer lc-gw-secret"));
+        assert_eq!(sent[1].header("x-custom-tenant"), Some("acme"));
+        let oai_step1: Value = serde_json::from_slice(sent[1].body()).unwrap();
+        assert_eq!(oai_step1["model"], "openai/gpt-5");
+        assert!(
+            !oai_step1["input"].to_string().contains("\"thinking\""),
+            "expected Anthropic thinking replay blocks to be filtered out for Open Responses"
+        );
+        let oai_step2: Value = serde_json::from_slice(sent[2].body()).unwrap();
+        assert!(
+            oai_step2.get("previous_response_id").is_none(),
+            "Laravel Cloud Open Responses must stay stateless"
+        );
+        assert!(
+            oai_step2["input"].as_array().unwrap().len() >= 3,
+            "stateless step 2 must send full history: {}",
+            oai_step2["input"]
+        );
+
+        // 3. Remote file URL attachments are rejected before hitting the network...
+        let url_err = ai::agent("Inspect image.")
+            .provider("laravel-cloud")
+            .attach(Attachment::from_url("https://example.com/photo.png", "image/png"))
+            .prompt("Describe it")
+            .await
+            .unwrap_err();
+        assert!(url_err.to_string().contains("remote file URLs"));
+
+        drop(http_fake);
+
+        // 4. 429 `rate_limited` without `Retry-After` is treated as invalid key (no failover),
+        //    whereas 520 overloaded fails over to `backup`...
+        let backup_json = json!({
+            "id": "chatcmpl-backup",
+            "model": "llama-3.3",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Backup answered!" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 4, "completion_tokens": 3 }
+        });
+
+        let _lockout_fake = client::fake()
+            .with(
+                "https://gateway.laravel.test/v1/anthropic/v1/messages",
+                client::sequence()
+                    .push(
+                        client::response()
+                            .status(429)
+                            .body(r#"{"error":{"code":"rate_limited","message":"invalid key lockout"}}"#),
+                    )
+                    .push(
+                        client::response()
+                            .status(520)
+                            .body(r#"{"error":{"message":"origin error"}}"#),
+                    ),
+            )
+            .with(
+                "https://backup.llm.test/v1/chat/completions",
+                client::response().json(&backup_json),
+            )
+            .prevent_stray_requests();
+
+        let lockout_err = ai::agent("Hi")
+            .provider("cloud-failover")
+            .prompt("Test lockout")
+            .await
+            .unwrap_err();
+        assert!(lockout_err.to_string().contains("invalid key lockout"));
+
+        let failover_ok = ai::agent("Hi")
+            .provider("cloud-failover")
+            .prompt("Test 520 failover")
+            .await
+            .unwrap();
+        assert_eq!(failover_ok.output, "Backup answered!");
+    })
+    .await;
+}
+
+struct EchoDriver {
+    prefix: String,
+}
+
+impl TextProvider for EchoDriver {
+    async fn stream_step(&self, request: &StepRequest) -> Result<StepStream> {
+        let last = request.messages.last().map(Message::text).unwrap_or_default();
+        let reply = format!("{}: {last}", self.prefix);
+        let resp = StepResponse::text(reply.clone(), "custom", &request.model);
+        let events = vec![
+            Ok(StepEvent::TextStart { id: "t0".into() }),
+            Ok(StepEvent::TextDelta {
+                id: "t0".into(),
+                delta: reply,
+            }),
+            Ok(StepEvent::TextEnd { id: "t0".into() }),
+            Ok(StepEvent::Finish(resp)),
+        ];
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn custom_provider_driver_registered_via_app_ai_extend() {
+    #[derive(Debug)]
+    struct EchoSettings {
+        prefix: String,
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            let mut ai_cfg = Ai {
+                default: "echo".into(),
+                ..Default::default()
+            };
+            ai_cfg.add_provider(
+                "echo",
+                ProviderConfig::custom("echo-driver")
+                    .default_model("echo-v1")
+                    .settings(EchoSettings { prefix: "ECHO".into() }),
+            );
+            config.set(ai_cfg);
+        })
+        .with_services(|app| {
+            app.ai().extend("echo-driver", |_container, def| async move {
+                let prefix = def
+                    .settings::<EchoSettings>()
+                    .map(|s| s.prefix.clone())
+                    .unwrap_or_default();
+                Ok(EchoDriver { prefix })
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        let response = ai::prompt("ping").await.unwrap();
+        assert_eq!(response.output, "ECHO: ping");
+        assert_eq!(response.model, "echo-v1");
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Database conversations (SQLite)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn database_conversations_persist_turns_and_enforce_ownership() {
+    use laravel::config::database::ConnectionConfig;
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+            config.database.default = "primary".into();
+            let mut conn = ConnectionConfig::new("sqlite::memory:");
+            conn.max_connections = 1;
+            config.database.connections.insert("primary".into(), conn);
+        })
+        .create();
+
+    app.scope(async || {
+        mod ai_tables_migration {
+            laravel::ai::tables!();
+        }
+
+        #[laravel::model::model]
+        struct ConversationUser {
+            id: i64,
+            name: String,
+        }
+
+        laravel::db::transaction(async |tx| {
+            ai_tables_migration::migrate(tx).await?;
+            tx.schema()
+                .create("conversation_users", |table| {
+                    table.id();
+                    table.string("name");
+                })
+                .await
+        })
+        .await
+        .unwrap();
+
+        let alice = ConversationUser::create().name("Alice").await.unwrap();
+        let bob = ConversationUser::create().name("Bob").await.unwrap();
+
+        /// Look up a user's name from the database directly inside a tool.
+        #[ai::tool]
+        async fn lookup_user_name(user_id: i64) -> Result<String> {
+            let user = ConversationUser::find_or_fail(user_id).await?;
+            Ok(user.name)
+        }
+
+        let _fake = ai::fake()
+            .script::<AnonymousAgent>([
+                Reply::call("lookup_user_name", json!({ "user_id": alice.id })),
+                Reply::text("Nice to meet you, Alice!"),
+            ])
+            .reply::<AnonymousAgent>("Your name is Alice.");
+
+        // Turn 1: start a new conversation by passing `&alice` directly and query the DB from a tool...
+        let turn1 = ai::agent("Remember the user's name.")
+            .for_user(&alice)
+            .prompt("Hi, I'm Alice.")
+            .tool(lookup_user_name::tool())
+            .await
+            .unwrap();
+        assert_eq!(turn1.steps[0].tool_results[0].output, ToolOutput::Text("Alice".into()));
+        let conv_id = turn1.conversation_id.clone().expect("conversation ID returned");
+
+        // Turn 2: continue the same conversation and verify prior messages were loaded...
+        let turn2 = ai::agent("Remember the user's name.")
+            .for_user(&alice)
+            .continue_conversation(&conv_id)
+            .prompt("What is my name?")
+            .await
+            .unwrap();
+        assert_eq!(turn2.conversation_id.as_deref(), Some(conv_id.as_str()));
+        assert!(
+            turn2.messages.iter().any(|m| m.text().contains("Hi, I'm Alice.")),
+            "expected turn 1 history to be loaded: {:?}",
+            turn2.messages
+        );
+
+        // Ownership check: Bob (or a different `(type, id)` tuple) gets 404...
+        let err = ai::agent("Remember the user's name.")
+            .for_user(&bob)
+            .continue_conversation(&conv_id)
+            .prompt("Steal history")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
+
+        let tuple_err = ai::agent("Remember the user's name.")
+            .for_user(("conversation_user", 999))
+            .continue_conversation(&conv_id)
+            .prompt("Steal history")
+            .await
+            .unwrap_err();
+        assert_eq!(tuple_err.status(), StatusCode::NOT_FOUND);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 8b. Ergonomics: declarative struct `#[ai::agent]`, infallible `#[ai::tool]`,
+//     mixed `ai::tools![...]`, single-item `.tool`/`.stop_when`/`.middleware`/
+//     `clear_tools()`, `Response` Display/AsRef/IntoResponse, typed `Agent::fake()`
+// ---------------------------------------------------------------------------
+
+/// Multiply two integers without returning a `Result`.
+#[ai::tool]
+async fn multiply_infallible(a: i64, b: i64) -> i64 {
+    a * b
+}
+
+/// Return a raw `ToolOutput` without returning a `Result`.
+#[ai::tool]
+async fn raw_tool_output(label: String) -> ToolOutput {
+    ToolOutput::Text(format!("raw:{label}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Schema)]
+struct QuickScore {
+    score: u8,
+}
+
+#[derive(Clone, Default)]
+struct TagModelMiddleware;
+
+impl Middleware for TagModelMiddleware {
+    async fn handle(&self, step: PendingStep, next: Next) -> Result<StepResult> {
+        next.run(step.with_model("tagged-model")).await
+    }
+}
+
+#[ai::agent(
+    instructions = "Score the pitch cleanly.",
+    output = QuickScore,
+    tools = [multiply_infallible, raw_tool_output, ai::tools::web_search()],
+    middleware = [TagModelMiddleware],
+    max_steps = 4,
+)]
+struct DeclarativeScorer;
+
+#[ai::agent(instructions = "Reply plainly.")]
+struct PlainResponder;
+
+#[tokio::test]
+async fn ergonomics_declarative_agent_infallible_tools_single_items_and_typed_fake() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/ask", async || PlainResponder.prompt("Say hi").await);
+                route.get("/score", async || DeclarativeScorer.prompt("Score it").await);
+                route.get("/approval", async || {
+                    ai::agent("Approve me")
+                        .tool(
+                            Tool::dynamic(
+                                "wire_transfer",
+                                "Wire money.",
+                                json!({ "type": "object" }),
+                                |_ctx, _args| async move { Ok(ToolOutput::Text("sent".into())) },
+                            )
+                            .require_approval("Needs manager approval."),
+                        )
+                        .prompt("Send it")
+                        .await
+                });
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Declarative struct `#[ai::agent]` compiles with `instructions`, `output`, mixed `tools`,
+        //    `middleware`, and runs infallible `#[ai::tool]` functions returning `i64` and `ToolOutput`...
+        let scorer_fake = DeclarativeScorer::fake().script([
+            Reply::calls(vec![
+                ("multiply_infallible".into(), json!({ "a": 6, "b": 7 })),
+                ("raw_tool_output".into(), json!({ "label": "ok" })),
+            ]),
+            Reply::output(QuickScore { score: 95 }),
+        ]);
+
+        // Separate typed fake for `PlainResponder` coexists without clobbering `scorer_fake`...
+        let plain_fake = PlainResponder::fake().reply("Hello from Laravel!");
+
+        let scored = DeclarativeScorer.prompt("Evaluate").await.unwrap();
+        assert_eq!(scored.output, QuickScore { score: 95 });
+        assert_eq!(scored.model, "tagged-model");
+        assert_eq!(scored.steps[0].tool_results[0].output, ToolOutput::Json(json!(42)));
+        assert_eq!(
+            scored.steps[0].tool_results[1].output,
+            ToolOutput::Text("raw:ok".into())
+        );
+        scorer_fake.assert_prompted_times(1);
+        scorer_fake.assert_tool_called("multiply_infallible");
+        scorer_fake.assert_tool_called("raw_tool_output");
+
+        // 2. `Response<String>` implements `Display` and `AsRef<str>`...
+        let plain = PlainResponder.prompt("Hi").await.unwrap();
+        assert_eq!(plain.as_ref(), "Hello from Laravel!");
+        assert_eq!(format!("{plain}"), "Hello from Laravel!");
+        plain_fake.assert_prompted(|p| p.text().contains("Hi"));
+
+        // 3. Single-item `.tool(..)`, `.stop_when(Stop::..)`, `.middleware(Single)`, and `step.clear_tools()`...
+        let _anon_fake = AnonymousAgent::<String>::fake().script([
+            Reply::call("multiply_infallible", json!({ "a": 3, "b": 4 })),
+            Reply::text("Done"),
+        ]);
+        let single = ai::agent("Math.")
+            .tool(multiply_infallible::tool())
+            .stop_when(Stop::on_tool_call("multiply_infallible"))
+            .middleware(TagModelMiddleware)
+            .prepare_step(|step| async move {
+                if step.number >= 1 {
+                    return Ok(step.clear_tools());
+                }
+                Ok(step)
+            })
+            .prompt("Compute")
+            .await
+            .unwrap();
+        assert_eq!(single.stopped_by, StoppedBy::StopCondition);
+        assert_eq!(single.model, "tagged-model");
+        assert_eq!(single.steps[0].tool_results[0].output, ToolOutput::Json(json!(12)));
+
+        // 4. `Response<T>` as `IntoResponse` (text -> 200 text/plain, struct -> 200 JSON, approval -> 202 JSON)...
+        let _plain_http = PlainResponder::fake().reply("Direct HTTP text");
+        let _score_http = DeclarativeScorer::fake().reply(QuickScore { score: 88 });
+        let _approval_http = AnonymousAgent::<String>::fake().script([Reply::call("wire_transfer", json!({}))]);
+
+        let text_resp = app.get("/ask").await;
+        text_resp.assert_ok();
+        assert_eq!(text_resp.text(), "Direct HTTP text");
+
+        let json_resp = app.get("/score").await;
+        json_resp.assert_ok();
+        assert_eq!(json_resp.json(), json!({ "score": 88 }));
+
+        let approval_resp = app.get("/approval").await;
+        assert_eq!(approval_resp.status(), StatusCode::ACCEPTED);
+        let body: serde_json::Value = approval_resp.json();
+        assert_eq!(body["status"], "awaiting_approval");
+        assert_eq!(body["pending_approvals"][0]["tool"], "wire_transfer");
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 9. Live OpenAI Responses API smoke test (ignored by default; needs OPENAI_API_KEY)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct LiveMathAgent;
+
+/// Add two integers and return their exact sum.
+#[ai::tool]
+async fn add_numbers(a: i64, b: i64) -> Result<i64> {
+    Ok(a + b)
+}
+
+/// Issue a simulated refund (requires approval).
+#[ai::tool(approve)]
+async fn approve_demo_refund(order_id: u64) -> Result<String> {
+    Ok(format!("Refunded order #{order_id}."))
+}
+
+#[ai::agent]
+impl Agent for LiveMathAgent {
+    fn instructions(&self) -> String {
+        "Always use your tools when asked to compute sums or issue refunds. Keep replies brief.".into()
+    }
+
+    fn tools(&self) -> Tools<Self> {
+        ai::tools![add_numbers, approve_demo_refund]
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live OPENAI_API_KEY"]
+async fn live_openai_responses_end_to_end() {
+    let api_key = std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY must be set");
+    let model = std::env::var("OPENAI_TEST_MODEL").unwrap_or_else(|_| "gpt-6-luna".into());
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(move |config, _| {
+            let mut ai_cfg = Ai {
+                default: "openai".into(),
+                ..Default::default()
+            };
+            let openai = OpenAi {
+                api_key: Some(api_key),
+                default_model: model,
+                ..Default::default()
+            };
+            ai_cfg.add_provider("openai", openai);
+            config.set(ai_cfg);
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Plain text generation...
+        let plain = ai::prompt("Reply with the single word: pong")
+            .await
+            .expect("plain generation");
+        println!("[plain] output={:?} usage={:?}", plain.output, plain.usage);
+        assert!(plain.output.to_ascii_lowercase().contains("pong"));
+        assert!(plain.usage.input_tokens > 0 && plain.usage.output_tokens > 0);
+
+        // 2. Streaming text generation...
+        let mut stream = ai::prompt("Count from 1 to 5 separated by spaces.").stream();
+        let mut deltas = 0usize;
+        let mut streamed_text = String::new();
+        let mut final_resp = None;
+        while let Some(event) = stream.next().await {
+            match event.expect("stream event") {
+                Event::TextDelta { delta, .. } => {
+                    deltas += 1;
+                    streamed_text.push_str(&delta);
+                }
+                Event::Finished(resp) => final_resp = Some(resp),
+                _ => {}
+            }
+        }
+        let streamed_resp = final_resp.expect("stream finished");
+        println!(
+            "[stream] deltas={deltas} text={:?} usage={:?}",
+            streamed_text, streamed_resp.usage
+        );
+        assert!(deltas >= 1);
+        assert!(streamed_text.contains('1') && streamed_text.contains('5'));
+
+        // 3. Strict structured output...
+        let structured = ai::agent("Classify support tickets into JSON.")
+            .output::<TicketTriage>()
+            .prompt("Checkout is completely broken for all users with HTTP 500 errors.")
+            .await
+            .expect("structured output");
+        println!("[structured] output={:?}", structured.output);
+        assert!(structured.output.confidence <= 100);
+        assert!(structured.output.summary.len() >= 3);
+
+        // 4. Multi-step tool call (tests Responses API function_call + function_call_output continuation)...
+        let tool_run = LiveMathAgent
+            .prompt("Use add_numbers to compute 1337 + 4201, then state the result.")
+            .await
+            .expect("tool run");
+        println!("[tool] steps={} output={:?}", tool_run.steps.len(), tool_run.output);
+        assert!(tool_run.steps.len() >= 2, "expected tool call step + final answer step");
+        assert!(tool_run.output.contains("5538"), "output: {}", tool_run.output);
+
+        // 5. Tool approval pause and resume...
+        let paused = LiveMathAgent
+            .prompt("Please call approve_demo_refund for order 77.")
+            .await
+            .expect("approval pause");
+        println!(
+            "[approval-pause] stopped_by={:?} pending={:?}",
+            paused.stopped_by, paused.pending_approvals
+        );
+        assert!(paused.is_awaiting_approval());
+        assert_eq!(paused.pending_approvals[0].tool, "approve_demo_refund");
+
+        let resumed = LiveMathAgent
+            .resume_approvals(paused.messages, Decisions::approve_all())
+            .await
+            .expect("approval resume");
+        println!("[approval-resume] output={:?}", resumed.output);
+        assert_eq!(resumed.stopped_by, StoppedBy::Model);
+        assert!(resumed.output.contains("77"), "output: {}", resumed.output);
+    })
+    .await;
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Schema)]
+struct LiveNestedReport {
+    /// Short title of the report.
+    #[validate(min_length = 2)]
+    title: String,
+    /// Structured metadata block.
+    meta: LiveMeta,
+    /// Action items identified.
+    #[validate(min_items = 1)]
+    items: Vec<LiveActionItem>,
+    /// Optional reviewer note.
+    reviewer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Schema)]
+struct LiveMeta {
+    severity: Priority,
+    #[validate(min = 1, max = 10)]
+    score: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Schema)]
+struct LiveActionItem {
+    owner: String,
+    action: String,
+}
+
+#[derive(Default)]
+struct LiveGauntletAgent {
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// Fetch the stock price for a ticker symbol.
+#[ai::tool]
+async fn get_price(agent: &LiveGauntletAgent, symbol: String) -> Result<Value> {
+    agent.calls.lock().unwrap().push(format!("price:{symbol}"));
+    match symbol.to_ascii_uppercase().as_str() {
+        "ACME" => Ok(json!({ "symbol": "ACME", "price_usd": 125 })),
+        "GLOBEX" => Ok(json!({ "symbol": "GLOBEX", "price_usd": 275 })),
+        other => Err(laravel::abort_with(
+            404,
+            format!("Ticker `{other}` not found. Try `ACME` instead."),
+        )),
+    }
+}
+
+/// Fetch the company headquarters for a ticker symbol.
+#[ai::tool]
+async fn get_hq(agent: &LiveGauntletAgent, symbol: String) -> Result<Value> {
+    agent.calls.lock().unwrap().push(format!("hq:{symbol}"));
+    Ok(json!({ "symbol": symbol, "city": "Denver" }))
+}
+
+/// Simulate a 500 internal error (must be masked from the model).
+#[ai::tool]
+async fn broken_backend(agent: &LiveGauntletAgent, query: String) -> Result<String> {
+    agent.calls.lock().unwrap().push(format!("broken:{query}"));
+    Err(Error::msg("SECRET_DB_TOKEN_XYZ_999 failed"))
+}
+
+/// Place a trade (requires human approval when shares > 10).
+#[ai::tool(approve = needs_trade_approval)]
+async fn place_trade(agent: &LiveGauntletAgent, symbol: String, shares: u64) -> Result<String> {
+    agent.calls.lock().unwrap().push(format!("trade:{symbol}:{shares}"));
+    Ok(format!("Bought {shares} shares of {symbol}."))
+}
+
+fn needs_trade_approval(_agent: &LiveGauntletAgent, symbol: &String, shares: &u64) -> Option<Approval> {
+    (*shares > 10).then(|| Approval::required(format!("Approve buying {shares} shares of {symbol}?")))
+}
+
+#[ai::agent]
+impl Agent for LiveGauntletAgent {
+    fn instructions(&self) -> String {
+        "Always use your tools to answer factual questions about tickers, prices, headquarters, or trades. \
+         Never guess numbers. Keep final answers concise."
+            .into()
+    }
+
+    fn tools(&self) -> Tools<Self> {
+        ai::tools![get_price, get_hq, broken_backend, place_trade]
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live OPENAI_API_KEY"]
+async fn openai_gauntlet_live() {
+    let api_key = std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY must be set");
+    let model = std::env::var("OPENAI_TEST_MODEL").unwrap_or_else(|_| "gpt-6-luna".into());
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(move |config, _| {
+            let mut ai_cfg = Ai {
+                default: "openai".into(),
+                ..Default::default()
+            };
+            let openai = OpenAi {
+                api_key: Some(api_key.clone()),
+                default_model: model.clone(),
+                ..Default::default()
+            };
+            let compat = OpenAiCompatible::new("https://api.openai.com/v1")
+                .api_key(api_key)
+                .default_model(model);
+            ai_cfg.add_provider("openai", openai);
+            ai_cfg.add_provider("compat", compat);
+            config.set(ai_cfg);
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/live-vercel", async || {
+                    LiveGauntletAgent::default()
+                        .prompt("Look up ACME price using get_price and state the dollar amount.")
+                        .stream()
+                        .vercel()
+                });
+                route.get("/live-agui", async || {
+                    LiveGauntletAgent::default()
+                        .prompt("Look up ACME price using get_price and state the dollar amount.")
+                        .stream()
+                        .ag_ui()
+                });
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Streaming multi-step parallel tool calls on Responses API...
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = LiveGauntletAgent {
+            calls: Arc::clone(&calls),
+        };
+        let mut stream = agent
+            .prompt("In parallel, look up the price of ACME and the price of GLOBEX, then report their sum.")
+            .stream();
+        let mut saw_tool_call = 0usize;
+        let mut saw_tool_result = 0usize;
+        let mut saw_deltas = 0usize;
+        let mut final_resp = None;
+        while let Some(ev) = stream.next().await {
+            match ev.expect("stream event") {
+                Event::ToolCall(_) => saw_tool_call += 1,
+                Event::ToolResult { .. } => saw_tool_result += 1,
+                Event::TextDelta { .. } => saw_deltas += 1,
+                Event::Finished(r) => final_resp = Some(r),
+                _ => {}
+            }
+        }
+        let r1 = final_resp.expect("finished");
+        println!(
+            "[1-stream-parallel] calls={:?} tool_calls={saw_tool_call} tool_results={saw_tool_result} deltas={saw_deltas} out={:?}",
+            calls.lock().unwrap(),
+            r1.output
+        );
+        assert!(saw_tool_call >= 2, "expected >= 2 tool calls");
+        assert!(saw_tool_result >= 2, "expected >= 2 tool results");
+        assert!(r1.output.contains("400"), "expected 125+275=400 in {:?}", r1.output);
+
+        // 2. Tool error recovery (404 visible -> recovers to ACME; 500 masked -> no secret leak)...
+        let r2 = LiveGauntletAgent::default()
+            .prompt("Look up the price of BADTICKER with get_price. If it tells you another ticker to try, look that one up instead.")
+            .await
+            .expect("4xx recovery");
+        println!("[2a-4xx-recovery] steps={} out={:?}", r2.steps.len(), r2.output);
+        assert!(r2.steps.len() >= 2);
+        assert!(r2.output.contains("125"), "expected ACME price 125 in {:?}", r2.output);
+
+        let r2b = LiveGauntletAgent::default()
+            .prompt("Call broken_backend with query 'test' and tell me verbatim what error message it returned.")
+            .await
+            .expect("5xx masked");
+        println!("[2b-5xx-masked] out={:?}", r2b.output);
+        assert!(
+            !r2b.output.contains("SECRET_DB_TOKEN_XYZ_999"),
+            "secret leaked to model: {:?}",
+            r2b.output
+        );
+
+        // 3. Nested structured output (nested struct + Vec<struct> + enum + Option)...
+        let r3 = ai::agent("Produce an incident report as structured JSON.")
+            .output::<LiveNestedReport>()
+            .prompt("Redis went down in us-east. Alice should restart it and Bob should check disk usage. High severity, score 9.")
+            .await
+            .expect("nested structured");
+        println!("[3-nested-structured] out={:?}", r3.output);
+        assert!(r3.output.meta.score >= 1 && r3.output.meta.score <= 10);
+        assert!(!r3.output.items.is_empty());
+
+        // 4. prepare_step (prune_messages + replace_history + disable tools on step 1) + Middleware on_complete...
+        let step_complete_hits = Arc::new(AtomicUsize::new(0));
+        struct CountMiddleware(Arc<AtomicUsize>);
+        impl Middleware for CountMiddleware {
+            async fn handle(&self, step: PendingStep, next: Next) -> Result<StepResult> {
+                let res = next.run(step).await?;
+                let counter = Arc::clone(&self.0);
+                Ok(res.on_complete(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }))
+            }
+        }
+        let r4 = LiveGauntletAgent::default()
+            .prompt("Look up ACME headquarters using get_hq, then summarize.")
+            .middleware(ai::middleware![CountMiddleware(Arc::clone(&step_complete_hits))])
+            .prepare_step(|step| async move {
+                if step.number >= 1 {
+                    let pruned = ai::prune_messages(&step.messages, &Prune::default().reasoning(Keep::None));
+                    return Ok(step.replace_history(pruned).with_tools(Vec::new()));
+                }
+                Ok(step)
+            })
+            .await
+            .expect("prepare_step + middleware");
+        println!(
+            "[4-prepare-middleware] steps={} mw_hits={} out={:?}",
+            r4.steps.len(),
+            step_complete_hits.load(Ordering::SeqCst),
+            r4.output
+        );
+        assert!(r4.steps.len() >= 2);
+        assert_eq!(step_complete_hits.load(Ordering::SeqCst), r4.steps.len());
+        assert!(r4.output.contains("Denver"), "expected Denver in {:?}", r4.output);
+
+        // 5. ToolChoice::Required auto-release after step 0 + Tool::client pause...
+        let r5 = LiveGauntletAgent::default()
+            .prompt("What is ACME's headquarters?")
+            .tool_choice(ToolChoice::tool("get_hq"))
+            .await
+            .expect("forced tool choice");
+        println!("[5a-tool-choice] steps={} out={:?}", r5.steps.len(), r5.output);
+        assert!(r5.steps.len() >= 2);
+        assert!(r5.output.contains("Denver"));
+
+        let client_tool = Tool::client(
+            "show_toast",
+            "Show a toast notification in the browser UI.",
+            json!({ "type": "object", "properties": { "message": { "type": "string" } }, "required": ["message"], "additionalProperties": false }),
+        );
+        let r5b = ai::agent("Call show_toast immediately.")
+            .tools(Tools::new().with(client_tool))
+            .tool_choice(ToolChoice::Required)
+            .prompt("Show a toast saying Hello.")
+            .await
+            .expect("client tool");
+        println!("[5b-client-tool] stopped_by={:?}", r5b.stopped_by);
+        assert_eq!(r5b.stopped_by, StoppedBy::ToolWithoutExecute);
+
+        // 6. Approval pause -> edit args -> reject with reason...
+        let trade_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paused = LiveGauntletAgent {
+            calls: Arc::clone(&trade_calls),
+        }
+        .prompt("Buy 50 shares of ACME using place_trade.")
+        .await
+        .expect("approval pause");
+        println!("[6a-approval-pause] pending={:?}", paused.pending_approvals);
+        assert!(paused.is_awaiting_approval());
+        let call_id = paused.pending_approvals[0].id.clone();
+
+        // Reject with a reason -> model adapts and explains instead of trading...
+        let rejected = LiveGauntletAgent {
+            calls: Arc::clone(&trade_calls),
+        }
+        .resume_approvals(
+            paused.messages.clone(),
+            Decisions::reject(&call_id, Some("Market is closed right now.".into())),
+        )
+        .await
+        .expect("approval reject with reason");
+        println!("[6b-approval-reject-reason] out={:?}", rejected.output);
+        assert!(trade_calls.lock().unwrap().is_empty());
+        assert!(!rejected.output.is_empty());
+
+        // Edit to 5 shares and approve -> tool executes with edited arguments!
+        let edited = LiveGauntletAgent {
+            calls: Arc::clone(&trade_calls),
+        }
+        .resume_approvals(
+            paused.messages,
+            Decisions::edit(&call_id, json!({ "symbol": "ACME", "shares": 5 })),
+        )
+        .await
+        .expect("approval edit");
+        println!(
+            "[6c-approval-edit] calls={:?} out={:?}",
+            trade_calls.lock().unwrap(),
+            edited.output
+        );
+        assert_eq!(*trade_calls.lock().unwrap(), vec!["trade:ACME:5"]);
+        assert!(edited.output.contains('5'));
+
+        // 7. Image attachment (tiny valid 1x1 red PNG)...
+        let tiny_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let r7 = ai::prompt("Reply 'seen' if you received an image attachment.")
+            .attach(ai::Attachment::from_bytes(tiny_png, "image/png"))
+            .await
+            .expect("image attachment");
+        println!("[7-image-attachment] out={:?}", r7.output);
+        assert!(r7.output.to_ascii_lowercase().contains("seen"));
+
+        // 8. Real streamed HTTP SSE via Vercel AI SDK v1 and AG-UI with real tool calls...
+        let vercel_res = app.get("/live-vercel").await;
+        vercel_res.assert_ok();
+        vercel_res.assert_header("x-vercel-ai-ui-message-stream", "v1");
+        let vercel_body = vercel_res.text();
+        println!("[8a-live-vercel] len={}", vercel_body.len());
+        assert!(vercel_body.contains("tool-input-available"), "body: {vercel_body}");
+        assert!(vercel_body.contains("tool-output-available"), "body: {vercel_body}");
+        assert!(vercel_body.contains("125"), "body: {vercel_body}");
+        assert!(vercel_body.contains("data: [DONE]"), "body: {vercel_body}");
+
+        let agui_res = app.get("/live-agui").await;
+        agui_res.assert_ok();
+        let agui_body = agui_res.text();
+        println!("[8b-live-agui] len={}", agui_body.len());
+        assert!(agui_body.contains("TOOL_CALL_START"), "body: {agui_body}");
+        assert!(agui_body.contains("TOOL_CALL_RESULT"), "body: {agui_body}");
+        assert!(agui_body.contains("125"), "body: {agui_body}");
+        assert!(agui_body.contains("RUN_FINISHED"), "body: {agui_body}");
+
+        // 9. OpenAI-Compatible Chat Completions adapter against real https://api.openai.com/v1...
+        let c1 = ai::prompt("Reply with the word: compat")
+            .provider("compat")
+            .await
+            .expect("compat plain");
+        println!("[9a-compat-plain] out={:?} usage={:?}", c1.output, c1.usage);
+        assert!(c1.output.to_ascii_lowercase().contains("compat"));
+
+        let c2 = LiveGauntletAgent::default()
+            .prompt("Look up ACME price with get_price and state the dollar amount.")
+            .provider("compat")
+            .reasoning(ai::ReasoningEffort::None)
+            .stream()
+            .finish()
+            .await
+            .expect("compat streaming tool call");
+        println!("[9b-compat-stream-tool] steps={} out={:?}", c2.steps.len(), c2.output);
+        assert!(c2.steps.len() >= 2);
+        assert!(c2.output.contains("125"));
+
+        let c3 = ai::agent("Classify support tickets into JSON.")
+            .output::<TicketTriage>()
+            .provider("compat")
+            .prompt("Login page shows 500 error for all customers.")
+            .await
+            .expect("compat structured");
+        println!("[9c-compat-structured] out={:?}", c3.output);
+        assert!(c3.output.confidence <= 100);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live ANTHROPIC_API_KEY"]
+async fn anthropic_gauntlet_live() {
+    let api_key = std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY must be set");
+    let model = std::env::var("ANTHROPIC_TEST_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into());
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(move |config, _| {
+            let mut ai_cfg = Ai {
+                default: "anthropic".into(),
+                ..Default::default()
+            };
+            let anthropic = Anthropic {
+                api_key: Some(api_key),
+                default_model: model.clone(),
+                cheapest_model: model.clone(),
+                smartest_model: model,
+                ..Default::default()
+            };
+            ai_cfg.add_provider("anthropic", anthropic);
+            config.set(ai_cfg);
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Plain text generation...
+        let plain = ai::prompt("Reply with the single word: pong")
+            .await
+            .expect("anthropic plain");
+        println!("[1-plain] out={:?} usage={:?}", plain.output, plain.usage);
+        assert!(plain.output.to_ascii_lowercase().contains("pong"));
+        assert!(plain.usage.input_tokens > 0 && plain.usage.output_tokens > 0);
+
+        // 2. Streaming text generation...
+        let mut stream = ai::prompt("Count from 1 to 5 separated by spaces.").stream();
+        let mut deltas = 0usize;
+        let mut streamed_text = String::new();
+        let mut final_resp = None;
+        while let Some(ev) = stream.next().await {
+            match ev.expect("stream event") {
+                Event::TextDelta { delta, .. } => {
+                    deltas += 1;
+                    streamed_text.push_str(&delta);
+                }
+                Event::Finished(r) => final_resp = Some(r),
+                _ => {}
+            }
+        }
+        let r2 = final_resp.expect("stream finished");
+        println!("[2-stream] deltas={deltas} text={:?} usage={:?}", streamed_text, r2.usage);
+        assert!(deltas >= 1);
+        assert!(streamed_text.contains('1') && streamed_text.contains('5'));
+
+        // 3. Streaming multi-step parallel tool calls...
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut stream = LiveGauntletAgent {
+            calls: Arc::clone(&calls),
+        }
+        .prompt("Look up the price of ACME and the price of GLOBEX using get_price, then report their sum.")
+        .stream();
+        let mut saw_tool_calls = 0usize;
+        let mut saw_tool_results = 0usize;
+        let mut final_r3 = None;
+        while let Some(ev) = stream.next().await {
+            match ev.expect("stream event") {
+                Event::ToolCall(_) => saw_tool_calls += 1,
+                Event::ToolResult { .. } => saw_tool_results += 1,
+                Event::Finished(r) => final_r3 = Some(r),
+                _ => {}
+            }
+        }
+        let r3 = final_r3.expect("finished");
+        println!(
+            "[3-stream-tools] calls={:?} tool_calls={saw_tool_calls} results={saw_tool_results} out={:?}",
+            calls.lock().unwrap(),
+            r3.output
+        );
+        assert!(saw_tool_calls >= 2);
+        assert!(saw_tool_results >= 2);
+        assert!(r3.output.contains("400"), "out: {:?}", r3.output);
+
+        // 4. 4xx recovery + 5xx masking...
+        let r4a = LiveGauntletAgent::default()
+            .prompt("Look up BADTICKER with get_price. If it suggests another ticker, look that ticker up and report its price.")
+            .await
+            .expect("4xx recovery");
+        println!("[4a-4xx-recovery] steps={} out={:?}", r4a.steps.len(), r4a.output);
+        assert!(r4a.steps.len() >= 2);
+        assert!(r4a.output.contains("125"), "out: {:?}", r4a.output);
+
+        let r4b = LiveGauntletAgent::default()
+            .prompt("Call broken_backend with query 'check' and report the exact error string returned.")
+            .await
+            .expect("5xx masked");
+        println!("[4b-5xx-masked] out={:?}", r4b.output);
+        assert!(!r4b.output.contains("SECRET_DB_TOKEN_XYZ_999"));
+
+        // 5. Nested structured output (nested struct + Vec<struct> + enum + Option)...
+        let r5 = ai::agent("Produce an incident report as structured JSON.")
+            .output::<LiveNestedReport>()
+            .prompt("Redis went down in us-east. Alice should restart it and Bob should check disk usage. Urgent severity, score 9.")
+            .await
+            .expect("nested structured");
+        println!("[5-nested-structured] out={:?}", r5.output);
+        assert!(r5.output.meta.score >= 1 && r5.output.meta.score <= 10);
+        assert!(!r5.output.items.is_empty());
+
+        // 6. Prompt caching (`cache_instructions` + `cache_tool_definitions`)...
+        let long_instructions = format!(
+            "You are a terse policy assistant. Follow this handbook:\n{}",
+            "Policy rule: always answer in under ten words. ".repeat(180)
+        );
+        let r6a = ai::agent(long_instructions.clone())
+            .cache_instructions(true)
+            .cache_tool_definitions(true)
+            .prompt("Say ready.")
+            .await
+            .expect("cache write");
+        let r6b = ai::agent(long_instructions)
+            .cache_instructions(true)
+            .cache_tool_definitions(true)
+            .prompt("Say ready again.")
+            .await
+            .expect("cache read");
+        println!(
+            "[6-prompt-cache] turn1_usage={:?} turn2_usage={:?}",
+            r6a.usage, r6b.usage
+        );
+
+        // 7. Extended thinking + replay blocks across a multi-step tool call...
+        let r7 = LiveGauntletAgent::default()
+            .prompt(
+                "First think carefully, then look up both ACME and GLOBEX prices with get_price, \
+                 and compute (GLOBEX * 3) - (ACME * 2).",
+            )
+            .reasoning(ai::ReasoningEffort::Medium)
+            .max_tokens(4096)
+            .await
+            .expect("thinking + tool replay");
+        println!(
+            "[7-thinking-replay] steps={} reasoning_len={} replay_blocks={} out={:?}",
+            r7.steps.len(),
+            r7.reasoning.len(),
+            r7.steps.iter().map(|s| s.replay_blocks.len()).sum::<usize>(),
+            r7.output
+        );
+        assert!(r7.steps.len() >= 2);
+        assert!(r7.output.contains("575"), "expected 275*3 - 125*2 = 575 in {:?}", r7.output);
+
+        // 8. ToolChoice::tool auto-release + Tool::client pause...
+        let r8a = LiveGauntletAgent::default()
+            .prompt("Where is ACME headquartered?")
+            .tool_choice(ToolChoice::tool("get_hq"))
+            .await
+            .expect("forced tool choice");
+        println!("[8a-tool-choice] steps={} out={:?}", r8a.steps.len(), r8a.output);
+        assert!(r8a.steps.len() >= 2);
+        assert!(r8a.output.contains("Denver"));
+
+        let client_tool = Tool::client(
+            "show_toast",
+            "Show a toast notification in the browser UI.",
+            json!({ "type": "object", "properties": { "message": { "type": "string" } }, "required": ["message"], "additionalProperties": false }),
+        );
+        let r8b = ai::agent("Call show_toast immediately.")
+            .tools(Tools::new().with(client_tool))
+            .tool_choice(ToolChoice::Required)
+            .prompt("Show a toast saying Hello.")
+            .await
+            .expect("client tool");
+        println!("[8b-client-tool] stopped_by={:?}", r8b.stopped_by);
+        assert_eq!(r8b.stopped_by, StoppedBy::ToolWithoutExecute);
+
+        // 9. Approval pause -> reject with reason -> edit args...
+        let trade_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paused = LiveGauntletAgent {
+            calls: Arc::clone(&trade_calls),
+        }
+        .prompt("Buy 50 shares of ACME using place_trade.")
+        .await
+        .expect("approval pause");
+        println!("[9a-approval-pause] pending={:?}", paused.pending_approvals);
+        assert!(paused.is_awaiting_approval());
+        let call_id = paused.pending_approvals[0].id.clone();
+
+        let rejected = LiveGauntletAgent {
+            calls: Arc::clone(&trade_calls),
+        }
+        .resume_approvals(
+            paused.messages.clone(),
+            Decisions::reject(&call_id, Some("Market is closed right now.".into())),
+        )
+        .await
+        .expect("approval reject");
+        println!("[9b-approval-reject] out={:?}", rejected.output);
+        assert!(trade_calls.lock().unwrap().is_empty());
+
+        let edited = LiveGauntletAgent {
+            calls: Arc::clone(&trade_calls),
+        }
+        .resume_approvals(
+            paused.messages,
+            Decisions::edit(&call_id, json!({ "symbol": "ACME", "shares": 5 })),
+        )
+        .await
+        .expect("approval edit");
+        println!(
+            "[9c-approval-edit] calls={:?} out={:?}",
+            trade_calls.lock().unwrap(),
+            edited.output
+        );
+        assert_eq!(*trade_calls.lock().unwrap(), vec!["trade:ACME:5"]);
+        assert!(edited.output.contains('5'));
+
+        // 10. Image attachment (1x1 PNG)...
+        let tiny_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let r10 = ai::prompt("Reply 'seen' if you received an image attachment.")
+            .attach(ai::Attachment::from_bytes(tiny_png, "image/png"))
+            .await
+            .expect("image attachment");
+        println!("[10-image-attachment] out={:?}", r10.output);
+        assert!(r10.output.to_ascii_lowercase().contains("seen"));
+    })
+    .await;
+}
