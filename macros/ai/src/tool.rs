@@ -22,7 +22,7 @@ enum ApproveMode {
 
 enum ToolArgItem {
     Flag(Ident),
-    KeyValue(Ident, Expr),
+    KeyValue(Ident, Box<Expr>),
 }
 
 impl Parse for ToolArgItem {
@@ -31,7 +31,7 @@ impl Parse for ToolArgItem {
         if input.peek(Token![=]) {
             let _: Token![=] = input.parse()?;
             let value: Expr = input.parse()?;
-            Ok(Self::KeyValue(key, value))
+            Ok(Self::KeyValue(key, Box::new(value)))
         } else {
             Ok(Self::Flag(key))
         }
@@ -64,56 +64,59 @@ impl Parse for ToolArgs {
                         ));
                     }
                 },
-                ToolArgItem::KeyValue(key, expr) => match key.to_string().as_str() {
-                    "name" => {
-                        let lit: LitStr = syn::parse2(quote!(#expr))?;
-                        args.name = Some(lit.value());
-                    }
-                    "sequential" => {
-                        let lit: syn::LitBool = syn::parse2(quote!(#expr))?;
-                        args.sequential = lit.value;
-                    }
-                    "strict" => {
-                        let lit: syn::LitBool = syn::parse2(quote!(#expr))?;
-                        args.strict = lit.value;
-                    }
-                    "approve" => match expr {
-                        Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(lit),
-                            ..
-                        }) => {
-                            args.approve = ApproveMode::Always(Some(lit.value()));
+                ToolArgItem::KeyValue(key, expr) => {
+                    let expr = *expr;
+                    match key.to_string().as_str() {
+                        "name" => {
+                            let lit: LitStr = syn::parse2(quote!(#expr))?;
+                            args.name = Some(lit.value());
                         }
-                        Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Bool(lit),
-                            ..
-                        }) => {
-                            args.approve = if lit.value {
-                                ApproveMode::Always(None)
-                            } else {
-                                ApproveMode::None
-                            };
+                        "sequential" => {
+                            let lit: syn::LitBool = syn::parse2(quote!(#expr))?;
+                            args.sequential = lit.value;
                         }
-                        Expr::Path(path) => {
-                            args.approve = ApproveMode::Predicate(path.path);
+                        "strict" => {
+                            let lit: syn::LitBool = syn::parse2(quote!(#expr))?;
+                            args.strict = lit.value;
                         }
+                        "approve" => match expr {
+                            Expr::Lit(syn::ExprLit {
+                                lit: syn::Lit::Str(lit),
+                                ..
+                            }) => {
+                                args.approve = ApproveMode::Always(Some(lit.value()));
+                            }
+                            Expr::Lit(syn::ExprLit {
+                                lit: syn::Lit::Bool(lit),
+                                ..
+                            }) => {
+                                args.approve = if lit.value {
+                                    ApproveMode::Always(None)
+                                } else {
+                                    ApproveMode::None
+                                };
+                            }
+                            Expr::Path(path) => {
+                                args.approve = ApproveMode::Predicate(path.path);
+                            }
+                            other => {
+                                return Err(syn::Error::new(
+                                    other.span(),
+                                    "`approve` takes a boolean, a reason string, or a predicate function path",
+                                ));
+                            }
+                        },
                         other => {
                             return Err(syn::Error::new(
-                                other.span(),
-                                "`approve` takes a boolean, a reason string, or a predicate function path",
+                                key.span(),
+                                format!(
+                                    "unknown `#[tool]` option `{other}`; supported options are `name`, `sequential`, \
+                                     `strict`, and `approve`"
+                                ),
                             ));
                         }
-                    },
-                    other => {
-                        return Err(syn::Error::new(
-                            key.span(),
-                            format!(
-                                "unknown `#[tool]` option `{other}`; supported options are `name`, `sequential`, \
-                                 `strict`, and `approve`"
-                            ),
-                        ));
                     }
-                },
+                }
             }
         }
 
