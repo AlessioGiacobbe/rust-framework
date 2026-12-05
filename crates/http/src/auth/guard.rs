@@ -307,7 +307,9 @@ impl<U: Authenticatable> Auth<U> {
     /// that needs it creates it.
     #[doc(hidden)]
     pub async fn of(parts: &Parts) -> Result<Self> {
-        let cache = parts.extensions.get::<AuthCache>();
+        let context_cache =
+            crate::context::Context::current().map(|context| crate::context::Internals::local::<AuthCache>(&context));
+        let cache = parts.extensions.get::<AuthCache>().or(context_cache.as_deref());
         if let Some(auth) = cache.and_then(|cache| cache.lock().get::<Self>().cloned()) {
             return Ok(auth);
         }
@@ -331,14 +333,14 @@ impl<U: Authenticatable> Auth<U> {
             extensions, headers, ..
         } = parts;
 
-        let services = super::services(extensions)?.clone();
+        let services = super::services(extensions)?;
         let registry = services.resolve::<Registry>().await?;
         let preset = extensions.get::<RequestUser<U>>().map(|user| user.0.clone());
 
         // A request guard's user goes without the session guard on routes without both...
         let session = match (registry.find::<U>(), extensions.get::<Session>()) {
             (Some(definition), Some(session)) => Some(Stateful {
-                encrypter: crate::crypt::of_request(extensions)?.clone(),
+                encrypter: crate::crypt::of_request(extensions)?,
                 provider: (definition.provider)(services).await?,
                 session: session.clone(),
                 cookies: extensions.get::<QueuedCookies>().cloned(),

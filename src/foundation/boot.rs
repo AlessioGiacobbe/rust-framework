@@ -1,6 +1,7 @@
 use crate::cache::CacheManagerInternals as _;
 use std::fmt;
-use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -15,6 +16,8 @@ use crate::errors::panic;
 pub type Booted = Box<dyn FnOnce(Container) -> BoxFuture<'static, Result<()>> + Send>;
 
 pub struct Boot {
+    /// Set to `true` once boot succeeds so hot paths skip cloning and polling `Shared`.
+    ready: Arc<AtomicBool>,
     /// The one boot, which every caller awaits. `Boot` keeps the future
     /// instead of the first caller owning it, so a caller that stops waiting,
     /// such as on a timeout, doesn't cancel the boot. The next caller resumes it.
@@ -23,15 +26,30 @@ pub struct Boot {
 
 impl Boot {
     pub(crate) fn new(app: Weak<context::App>, providers: Providers, booted: Vec<Booted>) -> Self {
-        let boot = panic::catch(boot(app, providers, booted).map(Ok))
-            .map(|caught| caught.unwrap_or_else(|error| Err(error.for_boot("booting the application failed"))));
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready);
+        let boot = panic::catch(boot(app, providers, booted).map(Ok)).map(move |caught| {
+            let result = caught.unwrap_or_else(|error| Err(error.for_boot("booting the application failed")));
+            if result.is_ok() {
+                ready_flag.store(true, Ordering::Release);
+            }
+            result
+        });
 
         Self {
+            ready,
             boot: boot.boxed().shared(),
         }
     }
 
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
     pub(crate) async fn run(&self) -> Result<()> {
+        if self.is_ready() {
+            return Ok(());
+        }
         self.boot.clone().await
     }
 }

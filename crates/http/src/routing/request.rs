@@ -42,7 +42,16 @@ impl Request {
     /// # }
     /// ```
     pub fn current_route(&self) -> Option<&CurrentRoute> {
-        self.extension::<CurrentRoute>()
+        if let Some(route) = self.extension::<CurrentRoute>() {
+            return Some(route);
+        }
+        self.current_route_cache()
+            .get_or_init(|| {
+                use crate::context::Internals as _;
+                crate::context::Context::with_current(|ctx| ctx.request()?.current_route().cloned()).flatten()
+            })
+            .as_deref()
+            .and_then(|any| any.downcast_ref::<CurrentRoute>())
     }
 
     /// Whether the matched route's handler is the given handler, as in `route_is(users::show)`.

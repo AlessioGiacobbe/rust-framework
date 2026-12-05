@@ -922,7 +922,7 @@ impl<M> Builder<M> {
             table: &self.select.from,
             rows: std::slice::from_ref(row),
             conflict: Conflict::Fail,
-            returning: Returning::Row,
+            returning: Returning::Row(&self.select.columns),
         });
         let reader = query.row_reader();
         async move {

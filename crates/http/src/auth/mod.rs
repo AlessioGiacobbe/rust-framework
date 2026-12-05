@@ -757,11 +757,15 @@ pub async fn __authenticated(request: &Request) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// Fails when the request extensions don't carry the application's services.
-pub fn services(extensions: &http::Extensions) -> Result<&Services> {
-    extensions
-        .get::<Services>()
-        .ok_or_else(|| crate::error::fail("authentication needs the application's services"))
+/// Fails when neither the request extensions nor the active context carry the application's services.
+pub fn services(extensions: &http::Extensions) -> Result<Services> {
+    if let Some(services) = extensions.get::<Services>() {
+        return Ok(services.clone());
+    }
+    if let Some(context) = crate::context::Context::current() {
+        return Ok(crate::context::Internals::services(&context).clone());
+    }
+    Err(crate::error::fail("authentication needs the application's services"))
 }
 
 /// A user's ID as a string, as cache keys and links hold it.

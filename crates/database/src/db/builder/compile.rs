@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use super::expr::{
     Aggregate, Arithmetic, Case, ColumnName, ColumnRef, Condition, ConditionKind, Escape, Expr, ExprKind, Function,
-    JsonKey, JsonPath, List, Operator, Order, Raw, RawPart, Search, SearchMode, Source, SourceKind, Target, Values,
-    union_alias,
+    JsonKey, JsonPath, List, Operator, Order, Raw, RawPart, Search, SearchMode, Selection, Source, SourceKind, Target,
+    Values, union_alias,
 };
 use super::{Direction, JoinKind, Lock, Select, Strength, Wait};
 use crate::Result;
@@ -69,8 +69,9 @@ pub(crate) enum Returning<'a> {
     Nothing,
     /// The integer key column. MySQL and MariaDB report it as the last insert ID instead.
     Id(&'a str),
-    /// Every column of the inserted row, on a driver that [returns inserted rows](Driver::returns_inserted_rows).
-    Row,
+    /// The inserted row, on a driver that [returns inserted rows](Driver::returns_inserted_rows): the
+    /// columns that the query selects by name, or every column when it selects anything else.
+    Row(&'a [Selection]),
 }
 
 /// `insert`, `insert_or_ignore`, and `upsert` are three states of one insert.
@@ -1337,8 +1338,23 @@ impl Compiler<'_> {
                 self.sql.push_str(" returning ");
                 self.identifier(column);
             }
-            Returning::Row if self.driver.returns_inserted_rows() => self.sql.push_str(" returning *"),
-            Returning::Row => return Err(crate::error::fail("MySQL can't return an inserted row")),
+            Returning::Row(columns) if self.driver.returns_inserted_rows() => {
+                self.sql.push_str(" returning ");
+                // By name when it can, so the statement returns the same columns after a migration
+                // adds one, which a prepared statement on PostgreSQL requires.
+                match returned_names(columns) {
+                    Some(names) => {
+                        for (index, name) in names.into_iter().enumerate() {
+                            if index > 0 {
+                                self.sql.push_str(", ");
+                            }
+                            self.identifier(name);
+                        }
+                    }
+                    None => self.sql.push('*'),
+                }
+            }
+            Returning::Row(_) => return Err(crate::error::fail("MySQL can't return an inserted row")),
         }
 
         Ok(())
@@ -1645,4 +1661,25 @@ fn vector_text(embedding: &[f32]) -> String {
     }
     text.push(']');
     text
+}
+
+/// The names of `columns` for an insert's `returning` clause, when each is a named column of the
+/// table, or `None` when the query selects every column or anything else.
+fn returned_names(columns: &[Selection]) -> Option<Vec<&str>> {
+    if columns.is_empty() {
+        return None;
+    }
+    columns
+        .iter()
+        .map(|column| match (&column.expr.0, &column.alias) {
+            (
+                ExprKind::Column(ColumnRef {
+                    name: ColumnName::Named(name),
+                    ..
+                }),
+                None,
+            ) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
 }

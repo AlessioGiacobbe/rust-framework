@@ -52,25 +52,28 @@ pub(crate) fn expand_json(input: DeriveInput) -> TokenStream {
             }
         }
     };
-    // A form field of the type validates as the JSON it serializes to.
+    // A form field of the type validates as the JSON it serializes to. A struct with named fields
+    // validates field by field instead, through `#[laravel::input]` or `Validate`.
+    let named = matches!(&input.data, Data::Struct(data) if matches!(data.fields, Fields::Named(_)));
     let (implementation, types, constraints) = input.generics.split_for_impl();
     let predicates = constraints.into_iter().flat_map(|clause| clause.predicates.iter());
-    let project = quote! {
-        impl #implementation ::laravel::validation::__private::Project for #name #types
-        where
-            #(#predicates,)*
-            for<'__project> #name #types: ::laravel::db::__Serialize,
-        {
-            fn project<'__laravel_a>(
-                &'__laravel_a self,
-                _: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                _: &str,
-                _: &::laravel::validation::__private::ProjectContext,
-            ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
-                ::laravel::validation::__private::project_json(self)
+    let project = (!named).then(|| {
+        quote! {
+            impl #implementation ::laravel::validation::__private::Project for #name #types
+            where
+                #(#predicates,)*
+                for<'__project> #name #types: ::laravel::db::__Serialize,
+            {
+                fn project<'__laravel_a>(
+                    &'__laravel_a self,
+                    _: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
+                    _: &::laravel::validation::__private::ProjectContext,
+                ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
+                    ::laravel::validation::__private::project_json(self)
+                }
             }
         }
-    };
+    });
     let (implementation, types, constraints) = input.generics.split_for_impl();
     let json_column = quote! {
         impl #implementation ::laravel::model::__Json for #name #types #constraints {}
@@ -112,7 +115,6 @@ pub(crate) fn expand_enum(input: DeriveInput) -> syn::Result<TokenStream> {
             fn project<'__laravel_a>(
                 &'__laravel_a self,
                 _: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                _: &str,
                 _: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
                 ::laravel::validation::__private::project_enum(self)
@@ -266,10 +268,9 @@ pub(crate) fn expand_newtype(input: DeriveInput) -> syn::Result<TokenStream> {
             fn project<'__laravel_a>(
                 &'__laravel_a self,
                 raw: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
-                path: &str,
                 ctx: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
-                ::laravel::validation::__private::Project::project(&self.#member, raw, path, ctx)
+                ::laravel::validation::__private::Project::project(&self.#member, raw, ctx)
             }
 
             fn transform(&mut self) {

@@ -66,38 +66,76 @@ impl TrustHosts {
             Hosts::Any => true,
             Hosts::Only(hosts) => hosts.iter().any(|pattern| matches(pattern, host)),
             Hosts::AppUrl => {
-                let app_host = host_of(app_url).to_ascii_lowercase();
-                host == app_host || is_subdomain(host, &app_host)
+                let app_host = host_of(app_url);
+                host.eq_ignore_ascii_case(app_host) || is_subdomain(host, app_host)
             }
         }
+    }
+
+    pub(crate) fn check(&self, request: &Request) -> Result<()> {
+        self.check_http(request.parts())
+    }
+
+    pub(crate) fn check_http(&self, parts: &http::request::Parts) -> Result<()> {
+        use crate::context::Internals as _;
+
+        if let Some(result) = crate::context::Context::with_current(|context| {
+            let config = context.config();
+            if matches!(config.app.env, Environment::Local | Environment::Testing) || matches!(self.hosts, Hosts::Any) {
+                return Ok(());
+            }
+
+            let origin_owned;
+            let host = if let Some(state) = context.request() {
+                host_of(state.origin_host())
+            } else {
+                origin_owned = crate::http::request::origin(&parts.headers, &parts.uri);
+                host_of(origin_owned.as_str())
+            };
+
+            if !self.trusts(host, &config.app.url) {
+                let host = host.to_ascii_lowercase();
+                return Err(crate::abort_with(400, "Bad request.").context(format!("the host `{host}` isn't trusted")));
+            }
+            Ok(())
+        }) {
+            return result;
+        }
+
+        let config = crate::config::config_of(&parts.extensions);
+        if matches!(config.app.env, Environment::Local | Environment::Testing) || matches!(self.hosts, Hosts::Any) {
+            return Ok(());
+        }
+        let origin_owned = crate::http::request::origin(&parts.headers, &parts.uri);
+        let host = host_of(origin_owned.as_str());
+        if !self.trusts(host, &config.app.url) {
+            let host = host.to_ascii_lowercase();
+            return Err(crate::abort_with(400, "Bad request.").context(format!("the host `{host}` isn't trusted")));
+        }
+        Ok(())
     }
 }
 
 impl Middleware for TrustHosts {
     async fn handle(&self, request: Request, next: Next) -> Result<Response> {
-        let config = request.shared_config();
-        let checks = !matches!(config.app.env, Environment::Local | Environment::Testing);
-        let host = host_of(&request.origin()).to_ascii_lowercase();
-
-        if checks && !self.trusts(&host, &config.app.url) {
-            // Laravel Classic tells the user only "Bad request."...
-            return Err(crate::abort_with(400, "Bad request.").context(format!("the host `{host}` isn't trusted")));
-        }
-
+        self.check(&request)?;
         Ok(next.run(request).await)
     }
 }
 
 fn matches(pattern: &str, host: &str) -> bool {
-    pattern
-        .strip_prefix("*.")
-        .map_or_else(|| pattern == host, |parent| is_subdomain(host, parent))
+    pattern.strip_prefix("*.").map_or_else(
+        || host.eq_ignore_ascii_case(pattern),
+        |parent| is_subdomain(host, parent),
+    )
 }
 
 fn is_subdomain(host: &str, parent: &str) -> bool {
-    host.strip_suffix(parent)
-        .and_then(|subdomain| subdomain.strip_suffix('.'))
-        .is_some_and(|subdomain| !subdomain.is_empty())
+    let Some(prefix_len) = host.len().checked_sub(parent.len()) else {
+        return false;
+    };
+    let bytes = host.as_bytes();
+    prefix_len >= 2 && bytes[prefix_len - 1] == b'.' && bytes[prefix_len..].eq_ignore_ascii_case(parent.as_bytes())
 }
 
 /// The host of a URL or a request's origin, without its scheme or port. For example, the host of

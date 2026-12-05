@@ -44,6 +44,83 @@ async fn store(inertia: Inertia) -> HttpResponse {
     inertia.back_with_errors(ValidationErrors::new().with("name", "Required."))
 }
 
+#[tokio::test]
+async fn devtools_records_only_local_opt_in() {
+    const ID: &str = "x-inertia-devtools-id";
+    use laravel::config::app::Environment::{Local, Production};
+
+    struct DevToolsPage;
+    impl inertia::Middleware for DevToolsPage {
+        fn root_view(&self, page: &inertia::RootPage<'_>) -> laravel::Result<laravel::view::Html> {
+            Ok(page.body())
+        }
+    }
+
+    for (environment, enabled) in [(Local, true), (Local, false), (Production, true)] {
+        let records = environment == Local && enabled;
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| {
+                config.app.env = environment.clone();
+                config.inertia.devtools = enabled;
+                config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+                config.session.driver = Driver::Memory;
+            })
+            .with_routing(|routing, _| {
+                routing.web(|route| {
+                    route.get("/settings", || async {
+                        inertia::render("Settings", props! { "name" => "Avery", "api_token" => "private-value" })
+                    });
+                });
+            })
+            .with_middleware(|middleware, _| {
+                middleware.global.append(test_peer);
+                middleware.web(|web| {
+                    web.append(inertia::middleware(DevToolsPage));
+                });
+            })
+            .create();
+        let initial = app.get("/settings").header("host", "localhost").await;
+        initial.assert_ok();
+        if !records {
+            initial
+                .assert_header_missing(ID)
+                .assert_dont_see("data-inertia-devtools-id");
+            continue;
+        }
+        let id = initial.header(ID).expect("recorder ID");
+        initial.assert_see(&format!(r#"data-inertia-devtools-id type="application/json">"{id}""#));
+        let path = format!("/_inertia/devtools/entries/{id}");
+        let entry = app.get(&path).header("host", "localhost").await;
+        entry
+            .assert_ok()
+            .assert_header_missing(ID)
+            .assert_dont_see("private-value");
+        let json = entry.json();
+        assert_eq!(json["__meta"]["component"], "Settings");
+        assert_eq!(json["propValues"]["name"], "Avery");
+        assert_eq!(json["propValues"]["api_token"], "[REDACTED]");
+        app.get(&path)
+            .header("host", "localhost")
+            .header("x-test-remote", "true")
+            .await
+            .assert_not_found();
+    }
+}
+
+#[laravel::http::middleware]
+async fn test_peer(mut request: Request, next: laravel::http::Next) -> laravel::Result<laravel::http::Response> {
+    let peer: std::net::SocketAddr = if request.header("x-test-remote").is_some() {
+        "192.0.2.4:10000"
+    } else {
+        "127.0.0.1:10000"
+    }
+    .parse()
+    .unwrap();
+    request.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+    Ok(next.run(request).await)
+}
+
 fn app() -> Application {
     Application::configure()
         .replace_env(Env::default())

@@ -743,7 +743,9 @@ impl ApplicationBuilder {
     /// The `migrate` commands run these migrations and every package's migrations, in name order.
     ///
     /// ```ignore
-    /// laravel::Application::configure().with_migrations(laravel::db::migrations!("database/migrations"));
+    /// laravel::db::migrations!(fn migrations = "database/migrations");
+    ///
+    /// laravel::Application::configure().with_migrations(migrations());
     /// ```
     #[cfg(feature = "database")]
     pub fn with_migrations(self, migrations: crate::db::Migrations) -> Self {
@@ -760,8 +762,10 @@ impl ApplicationBuilder {
     /// dump from `database/schema` on disk.
     ///
     /// ```ignore
+    /// laravel::db::migrations!(fn migrations = "database/migrations");
+    ///
     /// laravel::Application::configure()
-    ///     .with_migrations(laravel::db::migrations!("database/migrations"))
+    ///     .with_migrations(migrations())
     ///     .with_schema(laravel::db::schema!("database/schema"));
     /// ```
     #[cfg(feature = "database")]
@@ -1186,7 +1190,8 @@ fn assemble(
     routing.routes(crate::workflow::routes);
     let files = routing.collect();
     let serving = table::Serving {
-        boundary: &|route| route.route_layer(crate::http::shared(boundary.clone())),
+        boundary: boundary.clone(),
+        leaf_boundary: boundary.for_leaf(),
         unmatched: |request| {
             Box::pin(async move {
                 crate::storage::web::serve(request)
@@ -1260,13 +1265,23 @@ fn assemble(
         .expect("the application registers its schedule")
         .check(&shared)
         .map_err(StartupError::Schedule)?;
-    let router = middleware.global.apply_to_router(router);
+    let global = middleware.global;
+    #[cfg(feature = "inertia")]
+    let global = if shared.config.app.env.is_local() && shared.config.inertia.devtools {
+        global.with(laravel_http::inertia::DevToolsRecorder::default())
+    } else {
+        global
+    };
+    let (router, global_chain) = match crate::http::MiddlewareGroupInternals::fast_chain(&global) {
+        Some(chain) => (axum::Router::new().fallback_service(router), Some(chain)),
+        None => (global.apply_to_router(router), None),
+    };
     let kernel = Kernel {
         app: Arc::clone(&shared),
         proxies: middleware.proxies.on_laravel_cloud(shared.config.app.laravel_cloud),
         health: health_path,
     };
-    let router = kernel::wrap(router, kernel, boundary);
+    let router = kernel::wrap(router, kernel, boundary, global_chain);
 
     Ok(Application {
         router,

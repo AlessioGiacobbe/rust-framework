@@ -148,7 +148,9 @@ impl<G: RequestGuard> Middleware for AuthenticateVia<G> {
                 return Err(unauthenticated());
             };
 
-            if let Some(cache) = request.extension::<AuthCache>() {
+            let context_cache = crate::context::Context::current()
+                .map(|context| crate::context::Internals::local::<AuthCache>(&context));
+            if let Some(cache) = request.extension::<AuthCache>().or(context_cache.as_deref()) {
                 cache.forget::<G::User>();
             }
             RequestUser::insert(request.extensions_mut(), user);

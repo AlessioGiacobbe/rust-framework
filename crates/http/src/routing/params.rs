@@ -49,9 +49,20 @@ where
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let from_context = if parts.extensions.get::<CurrentRoute>().is_none() {
+            use crate::context::Internals as _;
+            crate::context::Context::with_current(|ctx| ctx.request()?.current_route().cloned()).flatten()
+        } else {
+            None
+        };
         let route = parts
             .extensions
             .get::<CurrentRoute>()
+            .or_else(|| {
+                from_context
+                    .as_deref()
+                    .and_then(|any| any.downcast_ref::<CurrentRoute>())
+            })
             .ok_or_else(|| crate::error::fail("`Params` can only be extracted for a route's handler"))?;
 
         parse(route.params(), |error| {
