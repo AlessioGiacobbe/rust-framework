@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::StreamExt;
 use laravel::ai::{
-    self, Agent, AnonymousAgent, Approval, Decisions, Event, FailedToolCall, Keep, Message, Middleware, Next,
-    PendingStep, Prune, Reply, Schema, StepEvent, StepRequest, StepResponse, StepResult, StepStream, Stop, StoppedBy,
-    TextProvider, Tool, ToolChoice, ToolContext, ToolOutput, Tools, Usage,
+    self, Agent, AgentOptions, AnonymousAgent, Approval, Decisions, Event, FailedToolCall, Keep, Message, Middleware,
+    Model, Next, PendingStep, ProviderOptions, ProviderTarget, Prune, ReasoningEffort, Reply, Schema, StepEvent,
+    StepRequest, StepResponse, StepResult, StepStream, Stop, StoppedBy, TextProvider, Tool, ToolChoice, ToolContext,
+    ToolOutput, Tools, Usage,
 };
 use laravel::broadcast::Channel;
-use laravel::config::ai::{Ai, Anthropic, LaravelCloud, OpenAi, OpenAiCompatible, ProviderConfig};
+use laravel::config::ai::{Ai, Anthropic, Gemini, LaravelCloud, OpenAi, OpenAiCompatible, ProviderConfig};
 use laravel::container::Inject;
 use laravel::http::{StatusCode, client};
 use laravel::testing::MakesHttpRequests;
@@ -1120,6 +1121,521 @@ async fn laravel_cloud_gateway_routes_anthropic_and_open_responses_and_enforces_
     .await;
 }
 
+#[tokio::test]
+async fn gemini_interactions_wire_adapter_handles_json_sse_tools_citations_and_errors() {
+    #[derive(Debug, Schema, Serialize, Deserialize, PartialEq)]
+    struct WeatherReport {
+        city: String,
+        note: Option<String>,
+    }
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            let mut ai = Ai::default();
+            ai.add_provider(
+                "gemini",
+                Gemini::with_api_key("gem-test-key")
+                    .base_url("https://gemini.local.test/v1beta")
+                    .header("x-tenant", "omega"),
+            );
+            ai.add_provider(
+                "backup",
+                OpenAiCompatible::new("https://backup.local.test/v1")
+                    .api_key("bk")
+                    .default_model("llama-3.3"),
+            );
+            ai.add_provider("gemini-failover", ProviderConfig::failover(["gemini", "backup"]));
+            config.set(ai);
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Multi-step tool loop + verbatim thought signature replay + structured output + citations...
+        let step1_response = json!({
+            "id": "int_step1",
+            "model": "gemini-4-hydrogen",
+            "status": "requires_action",
+            "steps": [
+                {
+                    "type": "thought",
+                    "signature": "sig_thought_123",
+                    "summary": [{ "type": "text", "text": "Need to check the weather tool." }]
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_weather_1",
+                    "name": "lookup_weather",
+                    "arguments": { "city": "Austin" }
+                }
+            ],
+            "usage": {
+                "total_input_tokens": 20,
+                "total_output_tokens": 10,
+                "total_thought_tokens": 15,
+                "total_cached_tokens": 5
+            }
+        });
+        let step2_response = json!({
+            "id": "int_step2",
+            "model": "gemini-4-hydrogen",
+            "status": "completed",
+            "steps": [
+                {
+                    "type": "model_output",
+                    "content": [{
+                        "type": "text",
+                        "text": r#"{"city":"Austin","note":"78F and sunny"}"#,
+                        "annotations": [
+                            {
+                                "type": "url_citation",
+                                "url": "https://weather.example.com/austin",
+                                "title": "Austin Forecast"
+                            },
+                            {
+                                "type": "url_citation",
+                                "url": "https://weather.example.com/austin",
+                                "title": "Duplicate URL"
+                            }
+                        ]
+                    }]
+                }
+            ],
+            "usage": {
+                "total_input_tokens": 35,
+                "total_output_tokens": 12
+            }
+        });
+
+        let http_fake = client::fake()
+            .with(
+                "https://gemini.local.test/v1beta/interactions",
+                client::sequence()
+                    .push(client::response().json(&step1_response))
+                    .push(client::response().json(&step2_response)),
+            )
+            .prevent_stray_requests();
+
+        /// Look up weather by city.
+        #[ai::tool]
+        async fn lookup_weather(city: String) -> String {
+            format!("{city}: 78F and sunny")
+        }
+
+        let response = ai::agent("Return a JSON weather report.")
+            .output::<WeatherReport>()
+            .provider("gemini")
+            .tools(ai::tools![
+                lookup_weather,
+                ai::tools::web_search(),
+                ai::tools::web_fetch(),
+                ai::tools::code_execution(),
+                ai::tools::file_search(["fileSearchStores/docs"]),
+            ])
+            .max_tokens(256)
+            .temperature(0.2)
+            .top_p(0.9)
+            .stop_sequences(["STOP"])
+            .reasoning(ReasoningEffort::Low)
+            .tool_choice(ToolChoice::Required)
+            .provider_options(
+                ProviderOptions::new()
+                    .set("gemini", "labels", json!({ "env": "test" }))
+                    .set("gemini", "thinking_budget", json!(1024)),
+            )
+            .prompt("How is Austin?")
+            .await
+            .unwrap();
+
+        assert_eq!(response.provider, "gemini");
+        assert_eq!(response.model, "gemini-4-hydrogen");
+        assert_eq!(
+            response.output,
+            WeatherReport {
+                city: "Austin".into(),
+                note: Some("78F and sunny".into()),
+            }
+        );
+        assert_eq!(response.reasoning, "Need to check the weather tool.");
+        assert_eq!(response.usage.input_tokens, 55);
+        assert_eq!(response.usage.output_tokens, 37);
+        assert_eq!(response.usage.reasoning_tokens, Some(15));
+        assert_eq!(response.usage.cache_read_input_tokens, Some(5));
+        assert_eq!(response.citations.len(), 1);
+        assert_eq!(response.citations[0].url, "https://weather.example.com/austin");
+        assert_eq!(response.citations[0].title.as_deref(), Some("Austin Forecast"));
+
+        let sent = http_fake.recorded();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0.header("x-goog-api-key"), Some("gem-test-key"));
+        assert_eq!(sent[0].0.header("x-tenant"), Some("omega"));
+
+        let req1: Value = serde_json::from_slice(sent[0].0.body()).unwrap();
+        assert_eq!(req1["model"], "gemini-4-hydrogen");
+        assert_eq!(req1["store"], false);
+        assert_eq!(req1["system_instruction"], "Return a JSON weather report.");
+        assert_eq!(req1["labels"]["env"], "test");
+        assert_eq!(req1["generation_config"]["max_output_tokens"], 256);
+        assert_eq!(req1["generation_config"]["thinking_level"], "low");
+        assert_eq!(req1["generation_config"]["thinking_budget"], 1024);
+        assert_eq!(req1["generation_config"]["tool_choice"], "any");
+        assert_eq!(req1["response_format"]["mime_type"], "application/json");
+        assert!(req1["response_format"]["schema"].get("additionalProperties").is_none());
+        assert_eq!(req1["response_format"]["schema"]["required"], json!(["city"]));
+        assert_eq!(req1["response_format"]["schema"]["properties"]["note"]["type"], "string");
+        let tool_types: Vec<&str> = req1["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("type").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            tool_types,
+            vec![
+                "function",
+                "google_search",
+                "url_context",
+                "code_execution",
+                "file_search"
+            ]
+        );
+
+        let req2: Value = serde_json::from_slice(sent[1].0.body()).unwrap();
+        assert!(req2.get("previous_interaction_id").is_none());
+        let input2 = req2["input"].as_array().unwrap();
+        assert_eq!(input2[0]["type"], "user_input");
+        assert_eq!(input2[1]["type"], "thought");
+        assert_eq!(input2[1]["signature"], "sig_thought_123");
+        assert_eq!(input2[2]["type"], "function_call");
+        assert_eq!(input2[2]["id"], "fc_weather_1");
+        assert_eq!(input2[3]["type"], "function_result");
+        assert_eq!(input2[3]["call_id"], "fc_weather_1");
+        assert_eq!(input2[3]["result"][0]["text"], "Austin: 78F and sunny");
+
+        drop(http_fake);
+
+        // 2. SSE streaming (`?alt=sse`): reasoning + provider tool + text + citations + usage...
+        let sse_body = concat!(
+            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"text\":\"Checking live search.\"},\"signature\":\"sig_s1\"}}\n\n",
+            "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"google_search_result\",\"id\":\"gs_1\"}}\n\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"text\",\"text\":\"Hello \"}}\n\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"text\",\"text\":\"Gemini!\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://ai.google.dev\",\"title\":\"Gemini Docs\"}]}}\n\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_sse\",\"model\":\"gemini-4-hydrogen\",\"status\":\"completed\",\"usage\":{\"total_input_tokens\":10,\"total_output_tokens\":4,\"total_thought_tokens\":6}}}\n\n",
+        );
+
+        let _sse_fake = client::fake()
+            .with(
+                "https://gemini.local.test/v1beta/interactions?alt=sse",
+                client::response()
+                    .header("content-type", "text/event-stream")
+                    .body(sse_body),
+            )
+            .prevent_stray_requests();
+
+        let mut stream = ai::prompt("Stream a greeting").provider("gemini").stream();
+        let mut saw_reasoning = String::new();
+        let mut saw_text = String::new();
+        let mut saw_provider_tool = false;
+        let mut saw_citation = false;
+        let mut final_resp = None;
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                Event::ReasoningDelta { delta, .. } => saw_reasoning.push_str(&delta),
+                Event::TextDelta { delta, .. } => saw_text.push_str(&delta),
+                Event::ProviderTool { provider, kind, .. } => {
+                    assert_eq!(provider, "gemini");
+                    assert_eq!(kind, "google_search_result");
+                    saw_provider_tool = true;
+                }
+                Event::Citation(c) => {
+                    assert_eq!(c.url, "https://ai.google.dev");
+                    saw_citation = true;
+                }
+                Event::Finished(resp) => final_resp = Some(resp),
+                _ => {}
+            }
+        }
+        let final_resp = final_resp.expect("stream should emit Event::Finished");
+        assert_eq!(saw_reasoning, "Checking live search.");
+        assert_eq!(saw_text, "Hello Gemini!");
+        assert!(saw_provider_tool);
+        assert!(saw_citation);
+        assert_eq!(final_resp.output, "Hello Gemini!");
+        assert_eq!(final_resp.usage.output_tokens, 10);
+
+        drop(_sse_fake);
+
+        // 3. Error classification: list-wrapped 400 API_KEY_INVALID & 403 leaked key do NOT fail over;
+        //    429 rate limit DOES fail over to `backup`...
+        let backup_json = json!({
+            "id": "chatcmpl-backup",
+            "model": "llama-3.3",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Backup after 429!" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 3, "completion_tokens": 4 }
+        });
+
+        let _err_fake = client::fake()
+            .with(
+                "https://gemini.local.test/v1beta/interactions",
+                client::sequence()
+                    .push(client::response().status(400).body(
+                        r#"[{"error":{"code":400,"message":"API key not valid","details":[{"reason":"API_KEY_INVALID"}]}}]"#,
+                    ))
+                    .push(client::response().status(403).body(
+                        r#"{"error":{"code":403,"message":"Your API key was reported as leaked."}}"#,
+                    ))
+                    .push(
+                        client::response()
+                            .status(429)
+                            .body(r#"{"error":{"code":429,"message":"Resource has been exhausted"}}"#),
+                    ),
+            )
+            .with(
+                "https://backup.local.test/v1/chat/completions",
+                client::response().json(&backup_json),
+            )
+            .prevent_stray_requests();
+
+        let bad_key = ai::prompt("Test bad key")
+            .provider("gemini-failover")
+            .await
+            .unwrap_err();
+        assert!(bad_key.to_string().contains("API key not valid"));
+
+        let leaked = ai::prompt("Test leaked key")
+            .provider("gemini-failover")
+            .await
+            .unwrap_err();
+        assert!(leaked.to_string().contains("reported as leaked"));
+
+        let failed_over = ai::prompt("Test 429 failover")
+            .provider("gemini-failover")
+            .await
+            .unwrap();
+        assert_eq!(failed_over.provider, "backup");
+        assert_eq!(failed_over.output, "Backup after 429!");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn runtime_byok_providers_failover_custom_instances_and_fakes() {
+    let app = test_app();
+
+    app.scope(async || {
+        let anthropic_ok = |text: &str| {
+            json!({
+                "id": "msg_byok",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{ "type": "text", "text": text }],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 5, "output_tokens": 4 }
+            })
+        };
+        let gemini_ok = |text: &str| {
+            json!({
+                "id": "int_byok",
+                "model": "gemini-4-hydrogen",
+                "status": "completed",
+                "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": text }] }],
+                "usage": { "total_input_tokens": 5, "total_output_tokens": 4 }
+            })
+        };
+        let groq_ok = json!({
+            "id": "chatcmpl-groq",
+            "model": "llama-3.3-70b",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Hello from Groq BYOK" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 4, "completion_tokens": 4 }
+        });
+
+        let http_fake = client::fake()
+            .with(
+                "https://byok-anthropic.test/v1/messages",
+                client::sequence()
+                    .push(client::response().json(anthropic_ok("Tenant A reply")))
+                    .push(client::response().json(anthropic_ok("Tenant B reply")))
+                    .push(
+                        client::response()
+                            .status(429)
+                            .body(r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#),
+                    ),
+            )
+            .with(
+                "https://byok-gemini.test/v1beta/interactions",
+                client::sequence()
+                    .push(client::response().json(gemini_ok("Gemini BYOK direct")))
+                    .push(client::response().json(gemini_ok("Gemini BYOK failover")))
+                    .push(client::response().json(json!({
+                        "id": "int_agent_1",
+                        "model": "gemini-4-hydrogen",
+                        "status": "requires_action",
+                        "steps": [{
+                            "type": "function_call",
+                            "id": "fc_tenant_1",
+                            "name": "ping_tenant",
+                            "arguments": {}
+                        }],
+                        "usage": { "total_input_tokens": 5, "total_output_tokens": 3 }
+                    })))
+                    .push(client::response().json(gemini_ok("Tenant agent done"))),
+            )
+            .with(
+                "https://byok-groq.test/v1/chat/completions",
+                client::response().json(&groq_ok),
+            )
+            .prevent_stray_requests();
+
+        // 1. Per-request BYOK keys are ephemeral and never leak across tenants...
+        let a = ai::prompt("Hi")
+            .provider(Anthropic::with_api_key("key-tenant-a").base_url("https://byok-anthropic.test/v1"))
+            .await
+            .unwrap();
+        let b = ai::prompt("Hi")
+            .provider(Anthropic::with_api_key("key-tenant-b").base_url("https://byok-anthropic.test/v1"))
+            .await
+            .unwrap();
+        assert_eq!(a.output, "Tenant A reply");
+        assert_eq!(b.output, "Tenant B reply");
+
+        // 2. Runtime Gemini BYOK + OpenAI-compatible with custom display name...
+        let gem = ai::prompt("Hi Gemini")
+            .provider(Gemini::with_api_key("key-gemini-1").base_url("https://byok-gemini.test/v1beta"))
+            .await
+            .unwrap();
+        assert_eq!(gem.provider, "gemini");
+        assert_eq!(gem.output, "Gemini BYOK direct");
+
+        let groq = ai::prompt("Hi Groq")
+            .provider(
+                ProviderTarget::from(
+                    OpenAiCompatible::new("https://byok-groq.test/v1")
+                        .api_key("key-groq-1")
+                        .default_model("llama-3.3-70b"),
+                )
+                .with_name("groq"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(groq.provider, "groq");
+        assert_eq!(groq.output, "Hello from Groq BYOK");
+
+        // 3. Heterogeneous runtime failover: Anthropic BYOK (429) -> Gemini BYOK (uses Gemini's own default model)...
+        let failover_resp = ai::prompt("Hi failover")
+            .provider(Anthropic::with_api_key("key-primary").base_url("https://byok-anthropic.test/v1"))
+            .fallback(Gemini::with_api_key("key-fallback-gem").base_url("https://byok-gemini.test/v1beta"))
+            .model("claude-sonnet-4-5")
+            .await
+            .unwrap();
+        assert_eq!(failover_resp.provider, "gemini");
+        assert_eq!(failover_resp.model, "gemini-4-hydrogen");
+        assert_eq!(failover_resp.output, "Gemini BYOK failover");
+
+        // 4. Stateful agent carrying a tenant's BYOK key keeps that key across a multi-step tool loop...
+        struct TenantGeminiAgent {
+            api_key: String,
+        }
+
+        /// Return pong.
+        #[ai::tool]
+        async fn ping_tenant() -> &'static str {
+            "pong"
+        }
+
+        impl Agent for TenantGeminiAgent {
+            type Output = String;
+
+            fn instructions(&self) -> String {
+                "Call ping_tenant then reply.".into()
+            }
+
+            fn options(&self) -> AgentOptions {
+                AgentOptions::default()
+                    .provider(Gemini::with_api_key(&self.api_key).base_url("https://byok-gemini.test/v1beta"))
+            }
+
+            fn tools(&self) -> Tools<Self> {
+                ai::tools![ping_tenant]
+            }
+        }
+
+        let agent_resp = TenantGeminiAgent {
+            api_key: "key-agent-loop".into(),
+        }
+        .prompt("Run ping")
+        .await
+        .unwrap();
+        assert_eq!(agent_resp.output, "Tenant agent done");
+        assert_eq!(agent_resp.steps.len(), 2);
+
+        let sent = http_fake.recorded();
+        assert_eq!(sent[0].0.header("x-api-key"), Some("key-tenant-a"));
+        assert_eq!(sent[1].0.header("x-api-key"), Some("key-tenant-b"));
+        assert_eq!(sent[2].0.header("x-goog-api-key"), Some("key-gemini-1"));
+        assert_eq!(sent[3].0.header("authorization"), Some("Bearer key-groq-1"));
+        assert_eq!(sent[4].0.header("x-api-key"), Some("key-primary"));
+        assert_eq!(sent[5].0.header("x-goog-api-key"), Some("key-fallback-gem"));
+        assert_eq!(sent[6].0.header("x-goog-api-key"), Some("key-agent-loop"));
+        assert_eq!(sent[7].0.header("x-goog-api-key"), Some("key-agent-loop"));
+
+        // Verify the Gemini failover request used Gemini's default model, not Anthropic's model ID...
+        let gem_failover_body: Value = serde_json::from_slice(sent[5].0.body()).unwrap();
+        assert_eq!(gem_failover_body["model"], "gemini-4-hydrogen");
+
+        drop(http_fake);
+
+        // 5. Direct runtime `TextProvider` instance via `ai::custom_provider` and `ProviderTarget::custom_named`...
+        let custom_reply = ai::prompt("Runtime instance")
+            .provider(
+                ProviderTarget::custom_named(
+                    "in-memory",
+                    EchoDriver {
+                        prefix: "RUNTIME".into(),
+                    },
+                )
+                .with_default_model("echo-1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom_reply.provider, "in-memory");
+        assert_eq!(custom_reply.model, "echo-1");
+        assert_eq!(custom_reply.output, "RUNTIME: Runtime instance");
+
+        let default_custom = ai::prompt("Hello")
+            .provider(ai::custom_provider(EchoDriver {
+                prefix: "DIRECT".into(),
+            }))
+            .model(Model::Named("direct-1".into()))
+            .await
+            .unwrap();
+        assert_eq!(default_custom.provider, "custom");
+        assert_eq!(default_custom.model, "direct-1");
+        assert_eq!(default_custom.output, "DIRECT: Hello");
+
+        // 6. `ai::fake()` still intercepts runtime BYOK calls cleanly without hitting the network...
+        let fake = ai::fake().reply::<AnonymousAgent>("Faked BYOK reply");
+        let faked = ai::prompt("Should stay local")
+            .provider(Gemini::with_api_key("unused-live-key"))
+            .await
+            .unwrap();
+        assert_eq!(faked.output, "Faked BYOK reply");
+        assert_eq!(faked.provider, "gemini");
+        fake.assert_prompted::<AnonymousAgent>(|p| p.provider == "gemini");
+    })
+    .await;
+}
+
 struct EchoDriver {
     prefix: String,
 }
@@ -1128,7 +1644,7 @@ impl TextProvider for EchoDriver {
     async fn stream_step(&self, request: &StepRequest) -> Result<StepStream> {
         let last = request.messages.last().map(Message::text).unwrap_or_default();
         let reply = format!("{}: {last}", self.prefix);
-        let resp = StepResponse::text(reply.clone(), "custom", &request.model);
+        let resp = StepResponse::text(reply.clone(), &request.provider, &request.model);
         let events = vec![
             Ok(StepEvent::TextStart { id: "t0".into() }),
             Ok(StepEvent::TextDelta {

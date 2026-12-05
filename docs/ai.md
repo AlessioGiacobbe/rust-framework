@@ -3,6 +3,7 @@
 - [Introduction](#introduction)
 - [Configuration](#configuration)
     - [Providers and failover](#providers-and-failover)
+    - [Runtime providers and user keys](#runtime-providers-and-user-keys)
     - [Custom providers](#custom-providers)
 - [Prompts and agents](#prompts-and-agents)
     - [One-off prompts](#one-off-prompts)
@@ -85,11 +86,13 @@ Laravel reads your provider settings from environment variables. Set an API key 
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `AI_PROVIDER` | `anthropic` | Selects the default provider: `anthropic`, `openai`, `laravel-cloud`, `ollama`, or a custom name you add in config. |
+| `AI_PROVIDER` | `anthropic` | Selects the default provider: `anthropic`, `openai`, `gemini`, `laravel-cloud`, `ollama`, or a custom name you add in config. |
 | `ANTHROPIC_API_KEY` | None | API key for the built-in `anthropic` provider (Messages API). |
 | `ANTHROPIC_MODEL` | `claude-sonnet-4-5` | Default model for `anthropic`. Override tiers with `ANTHROPIC_CHEAPEST_MODEL` and `ANTHROPIC_SMARTEST_MODEL`. |
 | `OPENAI_API_KEY` | None | API key for the built-in `openai` provider (Responses API). |
 | `OPENAI_MODEL` | `gpt-5` | Default model for `openai`. Override tiers with `OPENAI_CHEAPEST_MODEL` and `OPENAI_SMARTEST_MODEL`. |
+| `GEMINI_API_KEY` | None | API key for the built-in `gemini` provider (Interactions API). Set `GEMINI_URL` to override the default base URL. |
+| `GEMINI_MODEL` | `gemini-4-hydrogen` | Default model for `gemini`. Override tiers with `GEMINI_CHEAPEST_MODEL` and `GEMINI_SMARTEST_MODEL`. |
 | `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY` | None | API key for the built-in `laravel-cloud` provider on [Laravel Cloud](https://laravel.com/cloud). Routes Claude models through the Anthropic Messages endpoint and other models through stateless Open Responses. |
 | `LARAVEL_CLOUD_MODEL_GATEWAY_URL` | `https://gateway.laravel.cloud` | Base URL for `laravel-cloud`. Override tiers with `LARAVEL_CLOUD_MODEL`, `LARAVEL_CLOUD_CHEAPEST_MODEL`, and `LARAVEL_CLOUD_SMARTEST_MODEL`. |
 | `OLLAMA_URL` | `http://localhost:11434/v1` | Base URL for the built-in `ollama` provider (Chat Completions API). Set `OLLAMA_MODEL` for its default model. |
@@ -133,6 +136,69 @@ let response = ai::prompt("Classify this ticket.")
 ```
 
 Each provider in the failover list resolves `Model::Cheapest` and `Model::Smartest` to its own configured tier model.
+
+<a name="runtime-providers-and-user-keys"></a>
+### Runtime providers and user keys
+
+Some multi-tenant applications let each workspace or user supply their own API key instead of sharing one key from the environment. Rather than registering a provider globally in `src/app.rs`, you may pass a built-in provider configuration directly to `provider` on any prompt or agent:
+
+```rust
+use laravel::ai;
+use laravel::config::ai::Gemini;
+
+pub async fn summarize(api_key: &str, text: &str) -> laravel::Result<String> {
+    let response = ai::prompt(format!("Summarize this document:\n\n{text}"))
+        .provider(Gemini::with_api_key(api_key))
+        .await?;
+
+    Ok(response.output)
+}
+```
+
+Every built-in provider struct offers a `with_api_key` constructor (`Anthropic::with_api_key`, `OpenAi::with_api_key`, `Gemini::with_api_key`, and `LaravelCloud::with_api_key`) along with chainable setters such as `base_url` and `default_model`. For an OpenAI-compatible endpoint, pass `OpenAiCompatible::new("https://api.groq.com/openai/v1").api_key(key)` directly. Laravel constructs these providers for that single run and never caches them in the application registry, so one tenant's credentials cannot leak to another request.
+
+To fail over across different runtime or configured providers without matching array types, chain `fallback` after `provider`:
+
+```rust
+use laravel::ai::{self, Model};
+use laravel::config::ai::{Anthropic, Gemini};
+
+pub async fn answer(anthropic_key: &str, gemini_key: &str, question: &str) -> laravel::Result<String> {
+    let response = ai::prompt(question)
+        .provider(Anthropic::with_api_key(anthropic_key))
+        .fallback(Gemini::with_api_key(gemini_key))
+        .fallback("openai")
+        .model(Model::Default)
+        .await?;
+
+    Ok(response.output)
+}
+```
+
+When a reusable agent runs for a specific tenant, store the tenant's key on the agent struct and return it from `Agent::options`. Laravel reuses that provider across every step of the agent's tool loop:
+
+```rust
+use laravel::ai::{Agent, AgentOptions};
+use laravel::config::ai::Anthropic;
+
+pub struct WorkspaceAssistant {
+    pub api_key: String,
+}
+
+impl Agent for WorkspaceAssistant {
+    type Output = String;
+
+    fn instructions(&self) -> String {
+        "You answer questions about this workspace.".into()
+    }
+
+    fn options(&self) -> AgentOptions {
+        AgentOptions::default().provider(Anthropic::with_api_key(&self.api_key))
+    }
+}
+```
+
+If you have a custom `TextProvider` instance built at runtime, you may pass it directly to `provider` with `ai::custom_provider(instance)` or `ProviderTarget::custom_named("name", instance)`. In tests, `ai::fake()` still intercepts calls that pass a runtime provider, so your test suite never sends live HTTP requests.
 
 <a name="custom-providers"></a>
 ### Custom providers

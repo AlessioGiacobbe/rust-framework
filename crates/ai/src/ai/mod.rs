@@ -35,7 +35,10 @@ pub use message::{
     Attachment, AttachmentSource, Citation, ContentPart, FinishReason, Message, ReasoningEffort, ReplayBlock, Role,
     StoppedBy, Usage,
 };
-pub use provider::{Drivers, ProviderDefinition, Registry, TextProvider, registry};
+pub use provider::{
+    Drivers, IntoProvider, ProviderDefinition, ProviderTarget, Registry, TextProvider, custom_provider, failover,
+    registry,
+};
 pub use prune::{Keep, Prune, prune_messages};
 #[doc(hidden)]
 pub use schema::__validate_constraints;

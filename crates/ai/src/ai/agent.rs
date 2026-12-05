@@ -17,6 +17,7 @@ use super::conversation::{ConversationTarget, ForUser, Participant};
 use super::fake::{AgentFake, fake_agent};
 use super::loop_runner::{run_prompt, start_stream};
 use super::message::{Attachment, Citation, FinishReason, Message, ReasoningEffort, StoppedBy, Usage};
+use super::provider::{IntoProvider, ProviderTarget};
 use super::schema::Schema;
 use super::step::{BoxedMiddleware, IntoMiddlewareList, IntoStops, PendingStep, ProviderOptions, Step, Stop};
 use super::stream::Stream;
@@ -29,8 +30,10 @@ use crate::clock::exact_duration;
 /// Default agent options generated from `#[agent(..)]` or returned by [`Agent::options`].
 #[derive(Debug, Clone, Default)]
 pub struct AgentOptions {
-    /// Configured provider name override.
-    pub provider: Option<String>,
+    /// Configured provider name or runtime provider override.
+    pub provider: Option<ProviderTarget>,
+    /// Fallback providers tried in order if the primary provider fails with a retryable error.
+    pub fallbacks: Vec<ProviderTarget>,
     /// Model name or tier override.
     pub model: Option<Model>,
     /// Maximum generation steps.
@@ -61,10 +64,17 @@ pub struct AgentOptions {
 }
 
 impl AgentOptions {
-    /// Set the provider name.
+    /// Set the provider name or runtime provider target (such as `Anthropic::with_api_key(..)`).
     #[must_use]
-    pub fn provider(mut self, provider: impl Into<String>) -> Self {
-        self.provider = Some(provider.into());
+    pub fn provider(mut self, provider: impl IntoProvider) -> Self {
+        self.provider = Some(provider.into_provider());
+        self
+    }
+
+    /// Append a fallback provider to try if the primary provider fails with a retryable error.
+    #[must_use]
+    pub fn fallback(mut self, provider: impl IntoProvider) -> Self {
+        self.fallbacks.push(provider.into_provider());
         self
     }
 
@@ -312,7 +322,8 @@ pub struct PendingPrompt<A: Agent> {
     pub(crate) attachments: Vec<Attachment>,
     pub(crate) ad_hoc_messages: Vec<Message>,
     pub(crate) approval_decisions: Option<Decisions>,
-    pub(crate) provider: Option<String>,
+    pub(crate) provider: Option<ProviderTarget>,
+    pub(crate) fallbacks: Vec<ProviderTarget>,
     pub(crate) model: Option<Model>,
     pub(crate) max_steps: Option<usize>,
     pub(crate) max_tokens: Option<u32>,
@@ -359,6 +370,7 @@ impl<A: Agent> PendingPrompt<A> {
             ad_hoc_messages: Vec::new(),
             approval_decisions: None,
             provider: None,
+            fallbacks: Vec::new(),
             model: None,
             max_steps: None,
             max_tokens: None,
@@ -409,9 +421,33 @@ impl<A: Agent> PendingPrompt<A> {
         self
     }
 
-    /// Override the provider name for this call.
-    pub fn provider(mut self, provider: impl Into<String>) -> Self {
-        self.provider = Some(provider.into());
+    /// Override the provider for this call with a configured name (e.g. `"gemini"`), a runtime
+    /// provider config (e.g. `Anthropic::with_api_key(..)`), a runtime [`failover`](super::failover)
+    /// list, or a [`custom_provider`](super::custom_provider).
+    pub fn provider(mut self, provider: impl IntoProvider) -> Self {
+        self.provider = Some(provider.into_provider());
+        self
+    }
+
+    /// Append a fallback provider to try if the primary provider fails with a retryable error.
+    ///
+    /// Chain multiple `.fallback(..)` calls to build a heterogeneous failover list without needing
+    /// matching types in an array:
+    ///
+    /// ```no_run
+    /// use laravel::ai;
+    /// use laravel::config::ai::{Anthropic, Gemini};
+    ///
+    /// # async fn example(anthropic_key: &str, gemini_key: &str) -> laravel::Result<()> {
+    /// let reply = ai::prompt("Summarize this.")
+    ///     .provider(Anthropic::with_api_key(anthropic_key))
+    ///     .fallback(Gemini::with_api_key(gemini_key))
+    ///     .fallback("openai")
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn fallback(mut self, provider: impl IntoProvider) -> Self {
+        self.fallbacks.push(provider.into_provider());
         self
     }
 
@@ -668,6 +704,7 @@ impl PendingPrompt<AnonymousAgent<String>> {
             ad_hoc_messages: self.ad_hoc_messages,
             approval_decisions: self.approval_decisions,
             provider: self.provider,
+            fallbacks: self.fallbacks,
             model: self.model,
             max_steps: self.max_steps,
             max_tokens: self.max_tokens,

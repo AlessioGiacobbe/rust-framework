@@ -8,9 +8,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 
-use super::config::{Ai as Settings, CustomProvider, Model, ProviderConfig};
+use super::config::{
+    Ai as Settings, Anthropic, CustomProvider, Failover, Gemini, LaravelCloud, Model, OpenAi, OpenAiCompatible,
+    ProviderConfig,
+};
 use super::error::ProviderError;
-use super::providers::{AnthropicProvider, LaravelCloudProvider, OpenAiCompatibleProvider, OpenAiProvider};
+use super::providers::{
+    AnthropicProvider, GeminiProvider, LaravelCloudProvider, OpenAiCompatibleProvider, OpenAiProvider,
+};
 use super::step::{StepEvent, StepRequest, StepResponse, StepStream};
 use crate::config::DriverSettings;
 use crate::container::Container;
@@ -233,6 +238,7 @@ pub fn registry(drivers: Drivers, settings: &Settings) -> Result<Registry> {
             }
             ProviderConfig::Anthropic(_)
             | ProviderConfig::OpenAi(_)
+            | ProviderConfig::Gemini(_)
             | ProviderConfig::LaravelCloud(_)
             | ProviderConfig::OpenAiCompatible(_) => {}
         }
@@ -246,6 +252,227 @@ pub fn registry(drivers: Drivers, settings: &Settings) -> Result<Registry> {
             fakes: crate::testing::fake_stack::FakeStack::default(),
         }),
     })
+}
+
+/// Provider target passed to [`PendingPrompt::provider`](super::PendingPrompt::provider),
+/// [`PendingPrompt::fallback`](super::PendingPrompt::fallback), or
+/// [`AgentOptions::provider`](super::AgentOptions::provider).
+///
+/// Accepts a configured provider name (`"anthropic"`, `"gemini"`, `"laravel-cloud"`), an on-demand
+/// provider config built at runtime with a user's own API key (such as [`Anthropic::with_api_key`],
+/// [`OpenAi::with_api_key`], [`Gemini::with_api_key`], [`LaravelCloud::with_api_key`], or
+/// [`OpenAiCompatible::new`]), a runtime failover sequence ([`failover`]), or a direct
+/// [`TextProvider`] instance ([`custom_provider`]).
+#[derive(Clone)]
+pub struct ProviderTarget(ProviderTargetKind);
+
+#[derive(Clone)]
+enum ProviderTargetKind {
+    Named(String),
+    Config {
+        name: Option<String>,
+        config: Box<ProviderConfig>,
+    },
+    Failover(Vec<ProviderTarget>),
+    Instance {
+        name: String,
+        default_model: Option<String>,
+        provider: Arc<dyn ErasedTextProvider>,
+    },
+}
+
+impl fmt::Debug for ProviderTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            ProviderTargetKind::Named(name) => formatter.debug_tuple("Named").field(name).finish(),
+            ProviderTargetKind::Config { name, config } => formatter
+                .debug_struct("Config")
+                .field("name", name)
+                .field("config", config)
+                .finish(),
+            ProviderTargetKind::Failover(list) => formatter.debug_tuple("Failover").field(list).finish(),
+            ProviderTargetKind::Instance {
+                name, default_model, ..
+            } => formatter
+                .debug_struct("Instance")
+                .field("name", name)
+                .field("default_model", default_model)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl ProviderTarget {
+    /// Build a runtime failover target that tries `targets` in order.
+    #[must_use]
+    pub fn failover<I, P>(targets: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: IntoProvider,
+    {
+        Self(ProviderTargetKind::Failover(
+            targets.into_iter().map(IntoProvider::into_provider).collect(),
+        ))
+    }
+
+    /// Chain a fallback provider after this target, forming or extending a runtime failover list.
+    #[must_use]
+    pub fn or(self, fallback: impl IntoProvider) -> Self {
+        let next = fallback.into_provider();
+        match self.0 {
+            ProviderTargetKind::Failover(mut list) => {
+                list.push(next);
+                Self(ProviderTargetKind::Failover(list))
+            }
+            first => Self(ProviderTargetKind::Failover(vec![Self(first), next])),
+        }
+    }
+
+    /// Wrap a runtime [`TextProvider`] instance directly without registering a named driver.
+    #[must_use]
+    pub fn custom<P: TextProvider>(provider: P) -> Self {
+        Self::custom_named("custom", provider)
+    }
+
+    /// Wrap a runtime [`TextProvider`] instance under a custom display name.
+    #[must_use]
+    pub fn custom_named<P: TextProvider>(name: impl Into<String>, provider: P) -> Self {
+        Self(ProviderTargetKind::Instance {
+            name: name.into(),
+            default_model: None,
+            provider: Arc::new(provider),
+        })
+    }
+
+    /// Override the display name reported in `Response.provider`, events, and tracing for a
+    /// runtime provider config or custom instance.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        match &mut self.0 {
+            ProviderTargetKind::Config { name: slot, .. } => *slot = Some(name.into()),
+            ProviderTargetKind::Instance { name: slot, .. } => *slot = name.into(),
+            ProviderTargetKind::Named(_) | ProviderTargetKind::Failover(_) => {}
+        }
+        self
+    }
+
+    /// Set a fallback model ID on a custom [`ProviderTarget`].
+    #[must_use]
+    pub fn with_default_model(mut self, model: impl Into<String>) -> Self {
+        if let ProviderTargetKind::Instance { default_model, .. } = &mut self.0 {
+            *default_model = Some(model.into());
+        }
+        self
+    }
+
+    pub(crate) fn display_name(&self) -> String {
+        match &self.0 {
+            ProviderTargetKind::Named(name) => name.clone(),
+            ProviderTargetKind::Config { name, config } => name.clone().unwrap_or_else(|| config.driver().to_owned()),
+            ProviderTargetKind::Failover(list) => {
+                list.first().map_or_else(|| "failover".to_owned(), Self::display_name)
+            }
+            ProviderTargetKind::Instance { name, .. } => name.clone(),
+        }
+    }
+}
+
+/// Value accepted by `.provider(..)` and `.fallback(..)` on
+/// [`PendingPrompt`](super::PendingPrompt) and [`AgentOptions`](super::AgentOptions).
+pub trait IntoProvider {
+    /// Convert this value into a [`ProviderTarget`].
+    fn into_provider(self) -> ProviderTarget;
+}
+
+impl<T: Into<ProviderTarget>> IntoProvider for T {
+    fn into_provider(self) -> ProviderTarget {
+        self.into()
+    }
+}
+
+impl From<&str> for ProviderTarget {
+    fn from(name: &str) -> Self {
+        Self(ProviderTargetKind::Named(name.to_owned()))
+    }
+}
+
+impl From<String> for ProviderTarget {
+    fn from(name: String) -> Self {
+        Self(ProviderTargetKind::Named(name))
+    }
+}
+
+impl From<&String> for ProviderTarget {
+    fn from(name: &String) -> Self {
+        Self(ProviderTargetKind::Named(name.clone()))
+    }
+}
+
+impl From<ProviderConfig> for ProviderTarget {
+    fn from(config: ProviderConfig) -> Self {
+        Self(ProviderTargetKind::Config {
+            name: None,
+            config: Box::new(config),
+        })
+    }
+}
+
+impl From<Anthropic> for ProviderTarget {
+    fn from(config: Anthropic) -> Self {
+        Self::from(ProviderConfig::Anthropic(config))
+    }
+}
+
+impl From<OpenAi> for ProviderTarget {
+    fn from(config: OpenAi) -> Self {
+        Self::from(ProviderConfig::OpenAi(config))
+    }
+}
+
+impl From<Gemini> for ProviderTarget {
+    fn from(config: Gemini) -> Self {
+        Self::from(ProviderConfig::Gemini(config))
+    }
+}
+
+impl From<LaravelCloud> for ProviderTarget {
+    fn from(config: LaravelCloud) -> Self {
+        Self::from(ProviderConfig::LaravelCloud(config))
+    }
+}
+
+impl From<OpenAiCompatible> for ProviderTarget {
+    fn from(config: OpenAiCompatible) -> Self {
+        Self::from(ProviderConfig::OpenAiCompatible(config))
+    }
+}
+
+impl From<Failover> for ProviderTarget {
+    fn from(config: Failover) -> Self {
+        Self::from(ProviderConfig::Failover(config))
+    }
+}
+
+impl From<CustomProvider> for ProviderTarget {
+    fn from(config: CustomProvider) -> Self {
+        Self::from(ProviderConfig::Custom(config))
+    }
+}
+
+/// Build a runtime failover [`ProviderTarget`] across configured or on-demand providers.
+#[must_use]
+pub fn failover<I, P>(targets: I) -> ProviderTarget
+where
+    I: IntoIterator<Item = P>,
+    P: IntoProvider,
+{
+    ProviderTarget::failover(targets)
+}
+
+/// Wrap a runtime [`TextProvider`] instance directly for `.provider(ai::custom_provider(..))`.
+#[must_use]
+pub fn custom_provider<P: TextProvider>(provider: P) -> ProviderTarget {
+    ProviderTarget::custom(provider)
 }
 
 pub(crate) struct ResolvedTarget {
@@ -272,19 +499,60 @@ impl Registry {
         &self.inner.settings.default
     }
 
-    /// Resolve a provider name (which may be a failover list) and optional [`Model`] into one or
-    /// more concrete `(provider_name, model_id, provider)` attempts.
-    pub(crate) async fn resolve_targets(
+    /// Resolve a [`ProviderTarget`] (configured name, on-demand config, runtime failover list, or
+    /// custom runtime instance) and optional [`Model`] into concrete attempts.
+    pub(crate) async fn resolve_target(
         &self,
-        provider_name: Option<&str>,
+        target: Option<&ProviderTarget>,
         model: Option<&Model>,
     ) -> Result<Vec<ResolvedTarget>> {
-        let chosen = provider_name.unwrap_or(&self.inner.settings.default);
-        let config = self
-            .inner
-            .settings
-            .provider(chosen)
-            .ok_or_else(|| Error::msg(format!("AI provider `{chosen}` isn't defined in `config::ai::Ai`")))?;
+        match target.map(|t| &t.0) {
+            None => self.resolve_named(&self.inner.settings.default, model).await,
+            Some(ProviderTargetKind::Named(name)) => self.resolve_named(name, model).await,
+            Some(ProviderTargetKind::Config { name, config }) => {
+                self.resolve_ephemeral_config(name.as_deref(), config, model).await
+            }
+            Some(ProviderTargetKind::Failover(list)) => {
+                if list.is_empty() {
+                    return Err(Error::msg(
+                        "runtime AI failover list must contain at least one provider",
+                    ));
+                }
+                let mut resolved = Vec::with_capacity(list.len());
+                for (index, item) in list.iter().enumerate() {
+                    let item_model = match model {
+                        Some(Model::Named(_)) if index > 0 => None,
+                        other => other,
+                    };
+                    let mut nested = Box::pin(self.resolve_target(Some(item), item_model)).await?;
+                    resolved.append(&mut nested);
+                }
+                Ok(resolved)
+            }
+            Some(ProviderTargetKind::Instance {
+                name,
+                default_model,
+                provider,
+            }) => {
+                let resolved_model = match model {
+                    Some(Model::Named(m)) => m.clone(),
+                    _ => default_model.clone().unwrap_or_else(|| "default".to_owned()),
+                };
+                Ok(vec![ResolvedTarget {
+                    provider_name: name.clone(),
+                    model: resolved_model,
+                    provider: Arc::clone(provider),
+                }])
+            }
+        }
+    }
+
+    async fn resolve_named(&self, provider_name: &str, model: Option<&Model>) -> Result<Vec<ResolvedTarget>> {
+        let config = self.inner.settings.provider(provider_name).ok_or_else(|| {
+            Error::msg(format!(
+                "AI provider `{provider_name}` isn't defined in `config::ai::Ai`"
+            ))
+        })?;
 
         match config {
             ProviderConfig::Failover(failover) => {
@@ -299,8 +567,41 @@ impl Registry {
                 }
                 Ok(targets)
             }
-            _ => Ok(vec![self.resolve_single(chosen, model).await?]),
+            _ => Ok(vec![self.resolve_single(provider_name, model).await?]),
         }
+    }
+
+    async fn resolve_ephemeral_config(
+        &self,
+        name_override: Option<&str>,
+        config: &ProviderConfig,
+        model: Option<&Model>,
+    ) -> Result<Vec<ResolvedTarget>> {
+        if let ProviderConfig::Failover(failover) = config {
+            if failover.providers.is_empty() {
+                return Err(Error::msg(
+                    "runtime AI failover list must contain at least one provider",
+                ));
+            }
+            let mut targets = Vec::with_capacity(failover.providers.len());
+            for (index, target_name) in failover.providers.iter().enumerate() {
+                let target_model = match model {
+                    Some(Model::Named(_)) if index > 0 => None,
+                    other => other,
+                };
+                targets.push(self.resolve_single(target_name, target_model).await?);
+            }
+            return Ok(targets);
+        }
+
+        let name = name_override.unwrap_or_else(|| config.driver());
+        let resolved_model = config.resolve_model(model).unwrap_or_else(|| "default".to_owned());
+        let provider = self.build_provider(name, config).await?;
+        Ok(vec![ResolvedTarget {
+            provider_name: name.to_owned(),
+            model: resolved_model,
+            provider,
+        }])
     }
 
     pub(crate) async fn resolve_single(&self, provider_name: &str, model: Option<&Model>) -> Result<ResolvedTarget> {
@@ -332,24 +633,27 @@ impl Registry {
             return Ok(existing);
         }
 
-        let built: Arc<dyn ErasedTextProvider> = match config {
-            ProviderConfig::Anthropic(settings) => Arc::new(AnthropicProvider::new(name, settings.clone())),
-            ProviderConfig::OpenAi(settings) => Arc::new(OpenAiProvider::new(name, settings.clone())),
-            ProviderConfig::LaravelCloud(settings) => Arc::new(LaravelCloudProvider::new(name, settings.clone())),
-            ProviderConfig::OpenAiCompatible(settings) => {
-                Arc::new(OpenAiCompatibleProvider::new(name, settings.clone()))
-            }
-            ProviderConfig::Custom(custom) => self.build_custom(name, custom).await?,
-            ProviderConfig::Failover(_) => {
-                return Err(Error::msg(format!(
-                    "`{name}` is a failover list, not a concrete provider"
-                )));
-            }
-        };
+        let built = self.build_provider(name, config).await?;
 
         let mut guard = self.inner.instances.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = guard.entry(name.to_owned()).or_insert_with(|| Arc::clone(&built));
         Ok(Arc::clone(entry))
+    }
+
+    async fn build_provider(&self, name: &str, config: &ProviderConfig) -> Result<Arc<dyn ErasedTextProvider>> {
+        match config {
+            ProviderConfig::Anthropic(settings) => Ok(Arc::new(AnthropicProvider::new(name, settings.clone()))),
+            ProviderConfig::OpenAi(settings) => Ok(Arc::new(OpenAiProvider::new(name, settings.clone()))),
+            ProviderConfig::Gemini(settings) => Ok(Arc::new(GeminiProvider::new(name, settings.clone()))),
+            ProviderConfig::LaravelCloud(settings) => Ok(Arc::new(LaravelCloudProvider::new(name, settings.clone()))),
+            ProviderConfig::OpenAiCompatible(settings) => {
+                Ok(Arc::new(OpenAiCompatibleProvider::new(name, settings.clone())))
+            }
+            ProviderConfig::Custom(custom) => self.build_custom(name, custom).await,
+            ProviderConfig::Failover(_) => Err(Error::msg(format!(
+                "`{name}` is a failover list, not a concrete provider"
+            ))),
+        }
     }
 
     async fn build_custom(&self, name: &str, custom: &CustomProvider) -> Result<Arc<dyn ErasedTextProvider>> {

@@ -17,7 +17,7 @@ use super::error::{
 use super::events;
 use super::fake::{Recording, Reply};
 use super::message::{FinishReason, Message, ReasoningEffort, Role, StoppedBy, Usage};
-use super::provider::{ErasedTextProvider, Registry, ResolvedTarget, collect_step_stream};
+use super::provider::{ErasedTextProvider, ProviderTarget, Registry, ResolvedTarget, collect_step_stream};
 use super::schema::Schema;
 use super::step::{
     BoxedMiddleware, Next, PendingStep, ResponseFormat, Step, StepEvent, StepResponse, StepResult, StepResultKind,
@@ -103,7 +103,12 @@ async fn execute_loop<A: Agent>(
     let agent_name = pending.agent.name().to_owned();
     let agent_options = pending.agent.options();
 
-    let provider_name = pending.provider.clone().or(agent_options.provider.clone());
+    let primary_target = pending.provider.clone().or(agent_options.provider.clone());
+    let fallbacks = if pending.fallbacks.is_empty() {
+        agent_options.fallbacks.clone()
+    } else {
+        pending.fallbacks.clone()
+    };
     let model_choice = pending.model.clone().or(agent_options.model.clone());
 
     let registry = Registry::current();
@@ -118,7 +123,19 @@ async fn execute_loop<A: Agent>(
     let targets: Vec<ResolvedTarget> = if active_fake_rec.is_some() {
         Vec::new()
     } else if let Some(reg) = &registry {
-        reg.resolve_targets(provider_name.as_deref(), model_choice.as_ref())
+        let effective_target = if fallbacks.is_empty() {
+            primary_target.clone()
+        } else {
+            let mut chain = Vec::with_capacity(1 + fallbacks.len());
+            chain.push(
+                primary_target
+                    .clone()
+                    .unwrap_or_else(|| ProviderTarget::from(reg.default_provider_name())),
+            );
+            chain.extend(fallbacks);
+            Some(ProviderTarget::failover(chain))
+        };
+        reg.resolve_target(effective_target.as_ref(), model_choice.as_ref())
             .await?
     } else {
         return Err(Error::msg(
@@ -129,7 +146,7 @@ async fn execute_loop<A: Agent>(
     let primary_provider = targets
         .first()
         .map(|t| t.provider_name.clone())
-        .or_else(|| provider_name.clone())
+        .or_else(|| primary_target.as_ref().map(ProviderTarget::display_name))
         .or_else(|| registry.as_ref().map(|r| r.default_provider_name().to_owned()))
         .unwrap_or_else(|| "fake".to_owned());
     let primary_model = targets

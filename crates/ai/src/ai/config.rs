@@ -41,7 +41,7 @@ impl From<String> for Model {
 /// | Field | Variable | Default |
 /// | --- | --- | --- |
 /// | `default` | `AI_PROVIDER` | `"anthropic"` |
-/// | `providers` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY`, `OLLAMA_URL` | `anthropic`, `openai`, `laravel-cloud`, `ollama` |
+/// | `providers` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY`, `OLLAMA_URL` | `anthropic`, `openai`, `gemini`, `laravel-cloud`, `ollama` |
 ///
 /// Read it as `laravel::config().section::<Ai>()`. To add providers or failover lists in code,
 /// write a config file:
@@ -74,6 +74,7 @@ impl Default for Ai {
         let mut providers = BTreeMap::new();
         providers.insert("anthropic".to_owned(), ProviderConfig::Anthropic(Anthropic::default()));
         providers.insert("openai".to_owned(), ProviderConfig::OpenAi(OpenAi::default()));
+        providers.insert("gemini".to_owned(), ProviderConfig::Gemini(Gemini::default()));
         providers.insert(
             "laravel-cloud".to_owned(),
             ProviderConfig::LaravelCloud(LaravelCloud::default()),
@@ -105,6 +106,7 @@ impl Ai {
             ProviderConfig::Anthropic(Anthropic::from_env(env)),
         );
         providers.insert("openai".to_owned(), ProviderConfig::OpenAi(OpenAi::from_env(env)));
+        providers.insert("gemini".to_owned(), ProviderConfig::Gemini(Gemini::from_env(env)));
         providers.insert(
             "laravel-cloud".to_owned(),
             ProviderConfig::LaravelCloud(LaravelCloud::from_env(env)),
@@ -144,6 +146,8 @@ pub enum ProviderConfig {
     Anthropic(Anthropic),
     /// OpenAI's Responses API.
     OpenAi(OpenAi),
+    /// Google Gemini's Interactions API.
+    Gemini(Gemini),
     /// Laravel Cloud Model Gate (routes Claude models via Anthropic Messages and other models via Open Responses).
     LaravelCloud(LaravelCloud),
     /// Any OpenAI Chat Completions compatible endpoint (Ollama, Groq, DeepSeek, Mistral, OpenRouter, xAI).
@@ -155,6 +159,12 @@ pub enum ProviderConfig {
 }
 
 impl ProviderConfig {
+    /// Google Gemini settings with default base URL and model tiers.
+    #[must_use]
+    pub fn gemini() -> Gemini {
+        Gemini::default()
+    }
+
     /// Laravel Cloud Model Gate settings with default URL and model tiers.
     #[must_use]
     pub fn laravel_cloud() -> LaravelCloud {
@@ -185,12 +195,13 @@ impl ProviderConfig {
         CustomProvider::new(driver)
     }
 
-    /// The driver's name, such as `anthropic`, `openai`, or `laravel-cloud`.
+    /// The driver's name, such as `anthropic`, `openai`, `gemini`, or `laravel-cloud`.
     #[must_use]
     pub fn driver(&self) -> &str {
         match self {
             Self::Anthropic(_) => "anthropic",
             Self::OpenAi(_) => "openai",
+            Self::Gemini(_) => "gemini",
             Self::LaravelCloud(_) => "laravel-cloud",
             Self::OpenAiCompatible(_) => "openai_compatible",
             Self::Failover(_) => "failover",
@@ -215,6 +226,7 @@ impl ProviderConfig {
         match self {
             Self::Anthropic(c) => Some(&c.default_model),
             Self::OpenAi(c) => Some(&c.default_model),
+            Self::Gemini(c) => Some(&c.default_model),
             Self::LaravelCloud(c) => Some(&c.default_model),
             Self::OpenAiCompatible(c) => Some(&c.default_model),
             Self::Custom(c) => c.default_model.as_deref(),
@@ -228,6 +240,7 @@ impl ProviderConfig {
         match self {
             Self::Anthropic(c) => Some(&c.cheapest_model),
             Self::OpenAi(c) => Some(&c.cheapest_model),
+            Self::Gemini(c) => Some(&c.cheapest_model),
             Self::LaravelCloud(c) => Some(&c.cheapest_model),
             Self::OpenAiCompatible(c) => Some(c.cheapest_model.as_deref().unwrap_or(&c.default_model)),
             Self::Custom(c) => c.cheapest_model.as_deref().or(c.default_model.as_deref()),
@@ -241,6 +254,7 @@ impl ProviderConfig {
         match self {
             Self::Anthropic(c) => Some(&c.smartest_model),
             Self::OpenAi(c) => Some(&c.smartest_model),
+            Self::Gemini(c) => Some(&c.smartest_model),
             Self::LaravelCloud(c) => Some(&c.smartest_model),
             Self::OpenAiCompatible(c) => Some(c.smartest_model.as_deref().unwrap_or(&c.default_model)),
             Self::Custom(c) => c.smartest_model.as_deref().or(c.default_model.as_deref()),
@@ -283,6 +297,12 @@ impl Default for Anthropic {
 }
 
 impl Anthropic {
+    /// Build Anthropic settings with `api_key` (useful for runtime / BYOK provider overrides).
+    #[must_use]
+    pub fn with_api_key(api_key: impl Into<String>) -> Self {
+        Self::default().api_key(api_key)
+    }
+
     /// Read Anthropic settings from `env`.
     #[must_use]
     pub fn from_env(env: &Env) -> Self {
@@ -310,6 +330,48 @@ impl Anthropic {
                 .filter(|m| !m.is_empty())
                 .unwrap_or(defaults.smartest_model),
         }
+    }
+
+    /// Set the API key sent in `x-api-key`.
+    #[must_use]
+    pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Set the API base URL.
+    #[must_use]
+    pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Set the `anthropic-version` header.
+    #[must_use]
+    pub fn version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
+    }
+
+    /// Set the default model ID.
+    #[must_use]
+    pub fn default_model(mut self, model: impl Into<String>) -> Self {
+        self.default_model = model.into();
+        self
+    }
+
+    /// Set the model used for [`Model::Cheapest`].
+    #[must_use]
+    pub fn cheapest_model(mut self, model: impl Into<String>) -> Self {
+        self.cheapest_model = model.into();
+        self
+    }
+
+    /// Set the model used for [`Model::Smartest`].
+    #[must_use]
+    pub fn smartest_model(mut self, model: impl Into<String>) -> Self {
+        self.smartest_model = model.into();
+        self
     }
 }
 
@@ -370,6 +432,12 @@ impl Default for OpenAi {
 }
 
 impl OpenAi {
+    /// Build OpenAI settings with `api_key` (useful for runtime / BYOK provider overrides).
+    #[must_use]
+    pub fn with_api_key(api_key: impl Into<String>) -> Self {
+        Self::default().api_key(api_key)
+    }
+
     /// Read OpenAI settings from `env`.
     #[must_use]
     pub fn from_env(env: &Env) -> Self {
@@ -396,6 +464,55 @@ impl OpenAi {
                 .unwrap_or(defaults.smartest_model),
         }
     }
+
+    /// Set the API key sent as a bearer token.
+    #[must_use]
+    pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Set the API base URL.
+    #[must_use]
+    pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Set the `OpenAI-Organization` header.
+    #[must_use]
+    pub fn organization(mut self, organization: impl Into<String>) -> Self {
+        self.organization = Some(organization.into());
+        self
+    }
+
+    /// Set the `OpenAI-Project` header.
+    #[must_use]
+    pub fn project(mut self, project: impl Into<String>) -> Self {
+        self.project = Some(project.into());
+        self
+    }
+
+    /// Set the default model ID.
+    #[must_use]
+    pub fn default_model(mut self, model: impl Into<String>) -> Self {
+        self.default_model = model.into();
+        self
+    }
+
+    /// Set the model used for [`Model::Cheapest`].
+    #[must_use]
+    pub fn cheapest_model(mut self, model: impl Into<String>) -> Self {
+        self.cheapest_model = model.into();
+        self
+    }
+
+    /// Set the model used for [`Model::Smartest`].
+    #[must_use]
+    pub fn smartest_model(mut self, model: impl Into<String>) -> Self {
+        self.smartest_model = model.into();
+        self
+    }
 }
 
 impl fmt::Debug for OpenAi {
@@ -416,6 +533,139 @@ impl fmt::Debug for OpenAi {
 impl From<OpenAi> for ProviderConfig {
     fn from(config: OpenAi) -> Self {
         Self::OpenAi(config)
+    }
+}
+
+/// Settings for Google Gemini's Interactions API (`gemini`).
+///
+/// Sends requests to `<base_url>/interactions` (and `<base_url>/interactions?alt=sse` when
+/// streaming) with `x-goog-api-key`.
+///
+/// Reads `GEMINI_API_KEY`, `GEMINI_URL` (or `GEMINI_BASE_URL`), `GEMINI_MODEL`,
+/// `GEMINI_CHEAPEST_MODEL`, and `GEMINI_SMARTEST_MODEL`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Gemini {
+    /// API key sent in `x-goog-api-key`.
+    pub api_key: Option<String>,
+    /// API base URL. Defaults to `https://generativelanguage.googleapis.com/v1beta`.
+    pub base_url: String,
+    /// Extra HTTP headers sent on every request.
+    pub headers: BTreeMap<String, String>,
+    /// Default model when none is named.
+    pub default_model: String,
+    /// Model used for [`Model::Cheapest`].
+    pub cheapest_model: String,
+    /// Model used for [`Model::Smartest`].
+    pub smartest_model: String,
+}
+
+impl Default for Gemini {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_owned(),
+            headers: BTreeMap::new(),
+            default_model: "gemini-4-hydrogen".to_owned(),
+            cheapest_model: "gemini-3.1-flash-lite".to_owned(),
+            smartest_model: "gemini-4-carbon".to_owned(),
+        }
+    }
+}
+
+impl Gemini {
+    /// Build Gemini settings with `api_key` (useful for runtime / BYOK provider overrides).
+    #[must_use]
+    pub fn with_api_key(api_key: impl Into<String>) -> Self {
+        Self::default().api_key(api_key)
+    }
+
+    /// Read Gemini settings from `env`.
+    #[must_use]
+    pub fn from_env(env: &Env) -> Self {
+        let defaults = Self::default();
+        Self {
+            api_key: env.get::<String>("GEMINI_API_KEY").filter(|k| !k.is_empty()),
+            base_url: env
+                .get::<String>("GEMINI_URL")
+                .or_else(|| env.get::<String>("GEMINI_BASE_URL"))
+                .filter(|u| !u.is_empty())
+                .unwrap_or(defaults.base_url),
+            headers: BTreeMap::new(),
+            default_model: env
+                .get::<String>("GEMINI_MODEL")
+                .filter(|m| !m.is_empty())
+                .unwrap_or(defaults.default_model),
+            cheapest_model: env
+                .get::<String>("GEMINI_CHEAPEST_MODEL")
+                .filter(|m| !m.is_empty())
+                .unwrap_or(defaults.cheapest_model),
+            smartest_model: env
+                .get::<String>("GEMINI_SMARTEST_MODEL")
+                .filter(|m| !m.is_empty())
+                .unwrap_or(defaults.smartest_model),
+        }
+    }
+
+    /// Set the API key sent in `x-goog-api-key`.
+    #[must_use]
+    pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Set the API base URL.
+    #[must_use]
+    pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Set the default model ID.
+    #[must_use]
+    pub fn default_model(mut self, model: impl Into<String>) -> Self {
+        self.default_model = model.into();
+        self
+    }
+
+    /// Set the model used for [`Model::Cheapest`].
+    #[must_use]
+    pub fn cheapest_model(mut self, model: impl Into<String>) -> Self {
+        self.cheapest_model = model.into();
+        self
+    }
+
+    /// Set the model used for [`Model::Smartest`].
+    #[must_use]
+    pub fn smartest_model(mut self, model: impl Into<String>) -> Self {
+        self.smartest_model = model.into();
+        self
+    }
+
+    /// Add an extra HTTP header sent with every request.
+    #[must_use]
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+}
+
+impl fmt::Debug for Gemini {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Gemini")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("base_url", &self.base_url)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("default_model", &self.default_model)
+            .field("cheapest_model", &self.cheapest_model)
+            .field("smartest_model", &self.smartest_model)
+            .finish()
+    }
+}
+
+impl From<Gemini> for ProviderConfig {
+    fn from(config: Gemini) -> Self {
+        Self::Gemini(config)
     }
 }
 
@@ -463,6 +713,12 @@ impl Default for LaravelCloud {
 }
 
 impl LaravelCloud {
+    /// Build Laravel Cloud Model Gateway settings with `api_key` (useful for runtime / BYOK overrides).
+    #[must_use]
+    pub fn with_api_key(api_key: impl Into<String>) -> Self {
+        Self::default().api_key(api_key)
+    }
+
     /// Read Laravel Cloud Model Gateway settings from `env`.
     #[must_use]
     pub fn from_env(env: &Env) -> Self {

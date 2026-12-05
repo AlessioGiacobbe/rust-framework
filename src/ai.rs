@@ -58,13 +58,13 @@ pub use laravel_ai::ai::{
     Agent, AgentFake, AgentOptions, AiFake, AnonymousAgent, Approval, ApprovalMismatch, Attachment, AttachmentSource,
     BoxedMiddleware, Cancelled, Citation, ContentPart, ConversationId, ConversationStore, Decision, Decisions, Drivers,
     Event, FailedToolCall, FailedToolCallKind, FinishReason, ForUser, InsufficientCredits, IntoMiddlewareList,
-    IntoStops, IntoTool, InvalidOutput, Keep, Message, Middleware, Model, Next, NoSuchTool, Overloaded, Participant,
-    PendingApproval, PendingPrompt, PendingStep, ProviderDefinition, ProviderError, ProviderOptions, ProviderTool,
-    Prune, RateLimited, ReasoningEffort, RecordedPrompt, Registry, ReplayBlock, Reply, Response, ResponseFormat, Role,
-    Schema, Steering, SteeringHandle, SteeringOutcome, Step, StepEvent, StepRequest, StepResponse, StepResult,
-    StepStream, Stop, StopContext, StoppedBy, Stream, TextProvider, TooManySteps, Tool, ToolCall, ToolChoice,
-    ToolContext, ToolDefinition, ToolOutput, ToolResult, Tools, Usage, agent, events, fake, middleware, middleware_fn,
-    prompt, prune_messages, steering, tool, tools,
+    IntoProvider, IntoStops, IntoTool, InvalidOutput, Keep, Message, Middleware, Model, Next, NoSuchTool, Overloaded,
+    Participant, PendingApproval, PendingPrompt, PendingStep, ProviderDefinition, ProviderError, ProviderOptions,
+    ProviderTarget, ProviderTool, Prune, RateLimited, ReasoningEffort, RecordedPrompt, Registry, ReplayBlock, Reply,
+    Response, ResponseFormat, Role, Schema, Steering, SteeringHandle, SteeringOutcome, Step, StepEvent, StepRequest,
+    StepResponse, StepResult, StepStream, Stop, StopContext, StoppedBy, Stream, TextProvider, TooManySteps, Tool,
+    ToolCall, ToolChoice, ToolContext, ToolDefinition, ToolOutput, ToolResult, Tools, Usage, agent, custom_provider,
+    events, failover, fake, middleware, middleware_fn, prompt, prune_messages, steering, tool, tools,
 };
 
 pub(crate) struct AiServiceProvider;
