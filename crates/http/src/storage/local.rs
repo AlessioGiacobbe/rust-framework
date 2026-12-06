@@ -116,7 +116,7 @@ impl Local {
                 .file_name()
                 .ok_or_else(|| error::invalid_path(&path.to_string_lossy(), "the path has no file name"))?
                 .to_owned();
-            let temporary = format!("{TEMPORARY_PREFIX}{}", ulid::Ulid::new());
+            let temporary = format!("{TEMPORARY_PREFIX}{}", ulid::Ulid::generate());
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]

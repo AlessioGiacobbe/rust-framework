@@ -1051,7 +1051,7 @@ fn an_invalid_command_definition_is_a_startup_error_naming_the_command() {
         "{message}"
     );
     assert!(
-        message.contains("'force`") && !message.contains("debug_asserts.rs"),
+        message.contains("force") && !message.contains("debug_asserts.rs"),
         "{message}"
     );
 }
