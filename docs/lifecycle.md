@@ -63,7 +63,7 @@ Every request first enters Laravel's HTTP kernel. To the server, the kernel is y
 
 Next, the request passes through the global [middleware](middleware.md), which run on every request. They reject hosts your application doesn't serve, answer CORS requests, and trim the strings in form input. They run before routing, so [method spoofing](routing.md#form-method-spoofing) can turn an HTML form's `POST` into the `PUT` or `DELETE` your route expects.
 
-Then the router finds the route that matches the request. If no route matches, Laravel serves the matching file from `public/`, unless the file is hidden, such as `.env` or anything in `.git/`. If no file matches either, your fallback route handles the request, or the response is a `404`.
+Then the router finds the route that matches the request. If no route matches, Laravel serves the matching file from `public/`. If no file matches either, your fallback route handles the request, or the response is a `404`.
 
 <a name="the-route"></a>
 ### The route
