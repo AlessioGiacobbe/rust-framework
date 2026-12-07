@@ -285,8 +285,6 @@ pub async fn update() -> Redirect {
 }
 ```
 
-`Redirect::back()` goes to the page in the request's `Referer` header when it's one of your application's pages, or else to the last page in the user's [session](session.md), or else to your home page.
-
 You don't need to redirect back yourself when a submitted form is invalid. [Validation](validation.md#validation-responses) handles that for you by redirecting the user back to the form with the validation errors and their previous input.
 
 <a name="redirecting-to-routes"></a>

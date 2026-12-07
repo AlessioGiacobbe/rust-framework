@@ -4,8 +4,8 @@ use crate::context::{Context, Internals};
 use crate::http::Redirect;
 
 impl Redirect {
-    /// Redirect back to the previous page. That's the request's `Referer` when it's one of the
-    /// application's own pages, or else the last page the session saw, or else the application's URL.
+    /// Redirect back to the previous page. That's the request's `Referer`, or else the last page
+    /// the session saw, or else the application's URL.
     ///
     /// # Panics
     ///
@@ -25,8 +25,6 @@ impl Redirect {
     }
 }
 
-/// Whether `url`, resolved against `origin`, has the same scheme, host and port as `origin`. A
-/// relative URL does, and a protocol-relative one such as `//example.com` names another host.
 fn is_same_origin(url: &str, origin: &str) -> bool {
     let Ok(origin) = url::Url::parse(origin) else {
         return false;
