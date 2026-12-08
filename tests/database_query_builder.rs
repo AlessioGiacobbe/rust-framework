@@ -1513,6 +1513,11 @@ async fn json_checks() -> laravel::Result<()> {
     assert_eq!(names(col("options->theme").is_null()).await?, ["Ada", "Bo"]);
     assert_eq!(names(col("options->theme").eq(None::<&str>)).await?, ["Ada", "Bo"]);
     assert_eq!(names(!col("options->theme").is_null()).await?, ["Cy", "Di"]);
+    assert_eq!(
+        users().pluck::<Option<String>>("options->theme").await?,
+        [None, None, Some("dark".to_owned()), Some("light".to_owned())]
+    );
+    assert_eq!(names(col("options->theme").ne("dark")).await?, ["Di"]);
     assert_eq!(names(col("options->theme").like("DARK")).await?, ["Cy"]);
     assert_eq!(
         names(col("options->theme").like_case_sensitive("DARK")).await?,
@@ -2042,6 +2047,17 @@ async fn json_null_checks_work_with_a_binary_mysql_connection_collation() -> lar
     let null = || col("options->theme").is_null();
     assert_eq!(rows().filter(null()).pluck::<i64>("id").await?, [1, 2, 4]);
     assert_eq!(rows().filter(!null()).pluck::<i64>("id").await?, [3]);
+    assert_eq!(
+        rows().pluck::<Option<String>>("options->theme").await?,
+        [None, None, Some("null".to_owned()), None]
+    );
+    assert_eq!(
+        rows()
+            .filter(col("options->theme").eq("null"))
+            .pluck::<i64>("id")
+            .await?,
+        [3]
+    );
 
     Ok(())
 }
@@ -2422,15 +2438,17 @@ fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
             concat!(
                 "select * from `users` where `tenant_id` = ? and (",
                 "coalesce(json_contains(`roles`, ?), 0) ",
-                "or (json_extract(`preferences`, '$.\"notifications\".\"email\"') is null ",
-                "or json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) = json_type('null')) ",
+                "or case when json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null') ",
+                "then json_unquote(json_extract(`preferences`, '$.\"notifications\".\"email\"')) end is null ",
                 "or not (`team_id` <=> ?) ",
                 "or `name` like ? ",
-                "or json_unquote(json_extract(`preferences`, '$.\"theme\"')) collate utf8mb4_unicode_ci like ?) ",
+                "or case when json_type(json_extract(`preferences`, '$.\"theme\"')) <> json_type('null') ",
+                "then json_unquote(json_extract(`preferences`, '$.\"theme\"')) end collate utf8mb4_unicode_ci like ?) ",
                 "and not (`name` like ? ",
                 "or coalesce(json_contains(`roles`, ?), 0)) ",
                 "and ((year(`created_at`) = ? and month(`created_at`) >= ?) ",
-                "or (`team_id` <=> ? and json_unquote(json_extract(`preferences`, '$.\"languages\"[0]')) = ?))",
+                "or (`team_id` <=> ? and case when json_type(json_extract(`preferences`, '$.\"languages\"[0]')) <> json_type('null') ",
+                "then json_unquote(json_extract(`preferences`, '$.\"languages\"[0]')) end = ?))",
             ),
             &[
                 value(1_i64),
@@ -2491,8 +2509,8 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
             "select * from `users` where (`name` not like ? ",
             "or not (coalesce(json_contains(`roles`, ?), 0))) ",
             "and `tenant_id` = ? ",
-            "and ((json_extract(`preferences`, '$.\"notifications\".\"email\"') is not null ",
-            "and json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null')) ",
+            "and (case when json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null') ",
+            "then json_unquote(json_extract(`preferences`, '$.\"notifications\".\"email\"')) end is not null ",
             "or `team_id` is null)",
         ),
         &[text("bot\\_%"), text(r#"["guest","anon"]"#), value(1_i64)],
