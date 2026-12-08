@@ -338,7 +338,8 @@ async fn session_contract(app: &Application) -> laravel::Result<()> {
     app.get("/show")
         .cookie(cookie, &stale)
         .await
-        .assert_json(json!({ "id": id, "name": null }));
+        .assert_json_path("name", json!(null))
+        .assert_json_path_where("id", |fresh: String| fresh != id);
 
     let third = app
         .post("/remember")
@@ -348,9 +349,9 @@ async fn session_contract(app: &Application) -> laravel::Result<()> {
     let login = app.post("/login").with_cookies_from(&third).await;
     let login_id = login.text();
     assert_ne!(login_id, id);
-    assert_eq!(
-        rows(app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-        std::slice::from_ref(&login_id),
+    let ids = rows(app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    assert!(
+        ids.contains(&login_id) && !ids.contains(&third.text()),
         "regenerating destroys the old ID's session"
     );
     app.get("/show")
@@ -366,19 +367,21 @@ async fn session_contract(app: &Application) -> laravel::Result<()> {
         new_id
     });
     assert_ne!(new_id, login_id);
-    assert_eq!(
-        rows(app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
-        [new_id],
+    let ids = rows(app).await?.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    assert!(
+        ids.contains(&new_id) && !ids.contains(&login_id),
         "a request in flight during logout doesn't store the invalidated session again"
     );
     app.get("/show")
         .with_cookies_from(&login)
         .await
-        .assert_json(json!({ "id": login_id, "name": null }));
+        .assert_json_path("name", json!(null))
+        .assert_json_path_where("id", |fresh: String| fresh != login_id);
     app.get("/show")
         .with_cookies_from(&third)
         .await
-        .assert_json(json!({ "id": id, "name": null }));
+        .assert_json_path("name", json!(null))
+        .assert_json_path_where("id", |fresh: String| fresh != third.text());
 
     identity_contract(app).await
 }

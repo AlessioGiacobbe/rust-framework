@@ -137,12 +137,15 @@ impl Backend {
     ) -> Result<Session> {
         match self {
             Self::Store(store) => {
-                let id = id_or_new(incoming)?;
-                let payload = store.read(&id, *config.lifetime).await?;
-                let origin = if payload.is_some() { Write::Existing } else { Write::New };
-                let attributes = payload.map_or_else(Map::new, |payload| decode(&payload, encrypter));
+                let stored = match incoming.filter(|id| is_valid_id(id)) {
+                    Some(id) => store.read(&id, *config.lifetime).await?.map(|payload| (id, payload)),
+                    None => None,
+                };
 
-                Session::start(id, attributes, origin)
+                match stored {
+                    Some((id, payload)) => Session::start(id, decode(&payload, encrypter), Write::Existing),
+                    None => Session::start(try_random(ID_LENGTH)?, Map::new(), Write::New),
+                }
             }
             Self::Cookie => {
                 let (id, attributes) = match incoming.and_then(|cookie| unexpired(&cookie, now())) {
