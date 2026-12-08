@@ -507,6 +507,7 @@ where
     S: Service<axum::extract::Request, Response = Response, Error = Infallible> + Send + 'static,
     S::Future: Send,
 {
+    let is_head = *request.method() == Method::HEAD;
     let has_span = !span.is_disabled();
     let context = kernel.context(&request, origin, &id);
     let line = (has_span || handling.log).then(|| RequestLine {
@@ -553,11 +554,28 @@ where
         return response;
     };
 
-    // The server drops the body of a response that can't have one unread...
-    if matches!(status, 100..=199 | 204 | 304) {
+    // The server drops a body unread once it has sent the body's length, so it never polls the body...
+    // of a `HEAD` response, an empty one, or one whose status can't have a body...
+    let unsent = response.body().size_hint().exact().or_else(|| {
+        response
+            .headers()
+            .get(header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()
+    });
+    if is_head || unsent == Some(0) || matches!(status, 100..=199 | 204 | 304) {
         line.status = status;
     }
-    response.map(|body| Body::new(Logged { body, line, status }))
+    response.map(|body| {
+        Body::new(Logged {
+            body,
+            line,
+            status,
+            unsent,
+        })
+    })
 }
 
 /// Race `fut` against the shutdown cut-off without subscribing to the shutdown watch channel
@@ -674,12 +692,13 @@ impl Drop for RequestLine {
     }
 }
 
-/// A response's body that writes the request's line once the body ends. A body that fails ends the
-/// response on the server's side, so its line keeps the response's status.
+/// A response's body that writes the request's line once the body ends or has yielded its length. A
+/// body that fails ends the response on the server's side, so its line keeps the response's status.
 struct Logged {
     body: Body,
     line: RequestLine,
     status: u16,
+    unsent: Option<u64>,
 }
 
 impl HttpBody for Logged {
@@ -689,8 +708,17 @@ impl HttpBody for Logged {
     fn poll_frame(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let this = self.get_mut();
         let polled = Pin::new(&mut this.body).poll_frame(cx);
-        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
-            this.line.status = this.status;
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(unsent), Some(data)) = (&mut this.unsent, frame.data_ref()) {
+                    *unsent = unsent.saturating_sub(data.len() as u64);
+                    if *unsent == 0 {
+                        this.line.status = this.status;
+                    }
+                }
+            }
+            Poll::Ready(_) => this.line.status = this.status,
+            Poll::Pending => {}
         }
         polled
     }
