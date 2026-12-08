@@ -1,4 +1,4 @@
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -796,7 +796,7 @@ fn record_conflict(conflicts: &mut Vec<Vec<String>>, path: Vec<String>) {
 
 /// Applies a JSON-map transform to the non-file entries of `input`, keeping any uploaded files in
 /// place.
-pub(crate) fn transform_object(input: &mut InputObject, transform: &dyn Fn(&mut Map<String, Value>)) {
+fn transform_object(input: &mut InputObject, transform: &dyn Fn(&mut Map<String, Value>)) {
     let mut json = to_json_map(input);
     transform(&mut json);
     sync_json_object(input, json);
@@ -859,7 +859,128 @@ fn preserve_files(value: &mut InputValue) -> bool {
 /// old input.
 pub(crate) const PASSWORD_FIELDS: [&str; 3] = ["password", "password_confirmation", "current_password"];
 
-pub(crate) type Transform = Arc<dyn Fn(&mut Map<String, Value>) + Send + Sync>;
+type StringTransform = dyn Fn(&str, &mut InputValue) + Send + Sync;
+type ObjectTransform = dyn Fn(&mut Map<String, Value>) + Send + Sync;
+
+/// `Strings` rewrites each string by its dot path, so it also reaches JSON lists and single values,
+/// which Laravel keys as the list's items: `0`, `1`, and so on.
+/// `Object` holds a [`Request::transform_input`](crate::http::Request::transform_input) closure,
+/// which sees only an object's fields.
+#[derive(Clone)]
+pub(crate) enum Transform {
+    Strings(Arc<StringTransform>),
+    Object(Arc<ObjectTransform>),
+}
+
+impl Transform {
+    #[cfg(test)]
+    pub(crate) fn apply_value(&self, value: &mut InputValue) {
+        apply_transforms(std::slice::from_ref(self), value);
+    }
+
+    pub(crate) fn apply_input(&self, input: &mut InputObject) {
+        apply_input_transforms(std::slice::from_ref(self), input);
+    }
+}
+
+fn apply_transforms(transforms: &[Transform], value: &mut InputValue) {
+    match value {
+        InputValue::Object(input) => apply_input_transforms(transforms, input),
+        InputValue::Array(_) | InputValue::String(_) => {
+            let mut i = 0;
+            while i < transforms.len() {
+                if matches!(transforms[i], Transform::Strings(_)) {
+                    let end = i + transforms[i..]
+                        .iter()
+                        .take_while(|transform| matches!(transform, Transform::Strings(_)))
+                        .count();
+                    let batch = &transforms[i..end];
+                    match value {
+                        InputValue::Array(_) => each_string(value, &mut String::new(), false, batch),
+                        InputValue::String(_) => run_string_transforms("0", value, batch),
+                        _ => break,
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_input_transforms(transforms: &[Transform], input: &mut InputObject) {
+    let mut i = 0;
+    while i < transforms.len() {
+        if matches!(transforms[i], Transform::Strings(_)) {
+            let end = i + transforms[i..]
+                .iter()
+                .take_while(|transform| matches!(transform, Transform::Strings(_)))
+                .count();
+            each_field_string(input, &mut String::new(), false, &transforms[i..end]);
+            i = end;
+        } else {
+            let end = i + transforms[i..]
+                .iter()
+                .take_while(|transform| matches!(transform, Transform::Object(_)))
+                .count();
+            let batch = &transforms[i..end];
+            transform_object(input, &|json| {
+                for transform in batch {
+                    if let Transform::Object(f) = transform {
+                        f(json);
+                    }
+                }
+            });
+            i = end;
+        }
+    }
+}
+
+fn run_string_transforms(path: &str, value: &mut InputValue, transforms: &[Transform]) {
+    for transform in transforms {
+        if let Transform::Strings(f) = transform {
+            f(path, value);
+            if !matches!(value, InputValue::String(_)) {
+                break;
+            }
+        }
+    }
+}
+
+fn each_string(value: &mut InputValue, path: &mut String, nested: bool, transforms: &[Transform]) {
+    match value {
+        InputValue::String(_) => run_string_transforms(path, value, transforms),
+        InputValue::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                each_child_string(item, index, path, nested, transforms);
+            }
+        }
+        InputValue::Object(fields) => each_field_string(fields, path, nested, transforms),
+        _ => {}
+    }
+}
+
+fn each_field_string(fields: &mut InputObject, path: &mut String, nested: bool, transforms: &[Transform]) {
+    for (key, item) in fields.iter_mut() {
+        each_child_string(item, key, path, nested, transforms);
+    }
+}
+
+fn each_child_string(
+    item: &mut InputValue,
+    key: impl fmt::Display,
+    path: &mut String,
+    nested: bool,
+    transforms: &[Transform],
+) {
+    let parent = path.len();
+    let separator = if nested { "." } else { "" };
+    let _ = write!(path, "{separator}{key}");
+    each_string(item, path, true, transforms);
+    path.truncate(parent);
+}
 
 #[derive(Clone, Default)]
 pub struct Transforms(Vec<Transform>);
@@ -873,16 +994,12 @@ impl Transforms {
         self.0.push(transform);
     }
 
-    pub(crate) fn apply(&self, input: &mut Map<String, Value>) {
-        for transform in &self.0 {
-            transform(input);
-        }
+    pub(crate) fn apply_value(&self, value: &mut InputValue) {
+        apply_transforms(&self.0, value);
     }
 
     pub(crate) fn apply_input(&self, input: &mut InputObject) {
-        if !self.0.is_empty() {
-            transform_object(input, &|json| self.apply(json));
-        }
+        apply_input_transforms(&self.0, input);
     }
 }
 

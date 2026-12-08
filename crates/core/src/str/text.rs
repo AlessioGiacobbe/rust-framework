@@ -184,9 +184,23 @@ pub(super) fn swap(value: &str, replacements: &[(&str, &str)]) -> String {
 }
 
 pub(super) fn resembles(value: &str, pattern: &str) -> bool {
-    // Bytes match the same strings as characters: `*` is ASCII, and a literal character's first byte never equals...
-    // another character's continuation byte, so a match can't start or end inside a character...
-    let (pattern, value) = (pattern.as_bytes(), value.as_bytes());
+    let Some(first) = pattern.find('*') else {
+        return value == pattern;
+    };
+    let Some(value) = value.strip_prefix(&pattern[..first]) else {
+        return false;
+    };
+    let rest = &pattern[first + 1..];
+    let Some(last) = rest.rfind('*') else {
+        return value.ends_with(rest);
+    };
+    let Some(value) = value.strip_suffix(&rest[last + 1..]) else {
+        return false;
+    };
+
+    // Bytes match the same strings as characters: `*` is ASCII, and a literal character's first byte never equals
+    // another character's continuation byte, so a match can't start or end inside a character.
+    let (pattern, value) = (&pattern.as_bytes()[first..=first + 1 + last], value.as_bytes());
 
     let (mut p, mut v) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -332,6 +346,11 @@ mod tests {
     #[case("Foo", "foo", false)]
     #[case("blah/baz", "blah/baz/foo", false)]
     #[case("ä*", "ä/", true)]
+    #[case("a*a", "a", false)]
+    #[case("a**b", "ab", true)]
+    #[case("a*b*c", "ac", false)]
+    #[case("*.sku", "0.sku", true)]
+    #[case("*.sku", "0.note", false)]
     fn patterns_match_with_wildcards(#[case] pattern: &str, #[case] value: &str, #[case] expected: bool) {
         assert_eq!(resembles(value, pattern), expected);
     }

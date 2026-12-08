@@ -427,12 +427,12 @@ impl Request {
     /// Transforms run in the order you add them, so the middleware that runs first transforms the
     /// input first. Transforms also apply to [`query`](Self::query).
     pub fn transform_input(&mut self, transform: impl Fn(&mut Map<String, Value>) + Send + Sync + 'static) {
-        self.transform_input_arc(Arc::new(transform));
+        self.add_transform(input::Transform::Object(Arc::new(transform)));
     }
 
-    pub(crate) fn transform_input_arc(&mut self, transform: input::Transform) {
+    pub(crate) fn add_transform(&mut self, transform: input::Transform) {
         if !self.input.is_empty() {
-            input::transform_object(Arc::make_mut(&mut self.input), transform.as_ref());
+            transform.apply_input(Arc::make_mut(&mut self.input));
             self.publish_form_input();
         }
 
@@ -767,7 +767,7 @@ impl Request {
         }
     }
 
-    /// The body as JSON, whatever its shape, with the request's input transforms applied to an object.
+    /// The body as JSON, whatever its shape, with the request's input transforms applied.
     pub(crate) fn json_body(&self) -> Result<InputValue> {
         let bytes = match &self.loaded {
             Some(Loaded::Bytes { bytes, .. }) => bytes,
@@ -786,8 +786,8 @@ impl Request {
 
         let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
         let (mut value, _) = parse_json_body(bytes, max_key_bytes)?;
-        if let (InputValue::Object(body), Some(transforms)) = (&mut value, Transforms::of(&self.parts.extensions)) {
-            transforms.apply_input(body);
+        if let Some(transforms) = Transforms::of(&self.parts.extensions) {
+            transforms.apply_value(&mut value);
         }
 
         Ok(value)
@@ -823,11 +823,11 @@ impl Request {
 
     /// The query string's parameters alone, with the request's input transforms applied.
     pub(crate) fn query_input(&self) -> InputObject {
-        let mut query = self.uri().query().map(input::parse_form).unwrap_or_default();
+        let mut query = input::from_json_map(self.uri().query().map(input::parse_form).unwrap_or_default());
         if let Some(transforms) = Transforms::of(&self.parts.extensions) {
-            transforms.apply(&mut query);
+            transforms.apply_input(&mut query);
         }
-        input::from_json_map(query)
+        query
     }
 }
 
