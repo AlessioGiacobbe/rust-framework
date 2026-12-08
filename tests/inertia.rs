@@ -494,6 +494,23 @@ async fn flash_data_and_errors_survive_an_outdated_assets_reload() {
 }
 
 #[tokio::test]
+async fn redirects_back_ignore_referers_from_other_sites() {
+    let app = app();
+
+    app.post("/")
+        .header("referer", "https://evil.example/phish")
+        .await
+        .assert_redirect_to("/");
+
+    let visited = app.get("/about").await;
+    app.post("/")
+        .header("referer", "https://evil.example/phish")
+        .with_cookies_from(&visited)
+        .await
+        .assert_redirect_to("/about");
+}
+
+#[tokio::test]
 async fn failed_submissions_redirect_back_with_flash_data_and_errors() {
     let app = app();
     let response = app.post("/").header("x-inertia", "true").header("referer", "/").await;
