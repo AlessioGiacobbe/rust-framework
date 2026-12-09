@@ -333,7 +333,7 @@ mod sqs {
             .behavior_version(BehaviorVersion::latest())
             .http_client(
                 aws_smithy_http_client::Builder::new()
-                    .tls_provider(Provider::Rustls(CryptoMode::Ring))
+                    .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
                     .build_https(),
             )
             .region(Region::new("us-east-1"))

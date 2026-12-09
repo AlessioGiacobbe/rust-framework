@@ -70,97 +70,83 @@ impl Capture {
     }
 }
 
+struct Snapshot {
+    id: String,
+    started: Instant,
+    timestamp: jiff::Timestamp,
+    method: Method,
+    url: String,
+    headers: HeaderMap,
+}
+
 impl Middleware for Recorder {
     async fn handle(&self, mut request: Request, next: Next) -> crate::Result<Response> {
         if !local(&request) {
             return Ok(next.run(request).await);
         }
+
         if let Some(id) = request.path().strip_prefix(ENTRIES) {
-            let body = (request.method() == Method::GET && id.len() == 32)
-                .then(|| self.read(id))
-                .flatten();
-            return Ok(match body {
-                Some(body) => Response::new(body).with_header(header::CONTENT_TYPE, "application/json"),
-                None => Response::default().with_status(StatusCode::NOT_FOUND),
-            }
-            .with_header(header::CACHE_CONTROL, "no-store"));
+            return Ok(self.serve_entry(&request, id));
         }
+
         let mut random = [0; 16];
         if getrandom::fill(&mut random).is_err() {
             return Ok(next.run(request).await);
         }
+
         let id = hex::encode(random);
         let capture = Capture {
             id: Arc::from(id.as_str()),
             data: Arc::default(),
         };
-        let started = Instant::now();
-        let timestamp = jiff::Timestamp::now();
-        let method = request.method().clone();
-        let url = request.url();
-        let incoming = request.headers().clone();
+        let snapshot = Snapshot {
+            id,
+            started: Instant::now(),
+            timestamp: jiff::Timestamp::now(),
+            method: request.method().clone(),
+            url: request.url(),
+            headers: request.headers().clone(),
+        };
         request.extensions_mut().insert(capture.clone());
-        let mut response = next.run(request).await;
-        let Captured { route, component, page } =
-            std::mem::take(&mut *capture.data.lock().unwrap_or_else(PoisonError::into_inner));
-        let Some(route) = route else { return Ok(response) };
 
-        let kind = request_type(&incoming, component.is_some());
-        let batch = correlation(&incoming, "x-inertia-devtools-parent");
-        let parent = if kind == "prefetch" { &id } else { batch.unwrap_or(&id) };
+        let mut response = next.run(request).await;
+        let captured = std::mem::take(&mut *capture.data.lock().unwrap_or_else(PoisonError::into_inner));
+        if captured.route.is_none() {
+            return Ok(response);
+        }
+
+        let kind = request_type(&snapshot.headers, captured.component.is_some());
+        let batch = correlation(&snapshot.headers, "x-inertia-devtools-parent");
+        let parent = if kind == "prefetch" {
+            snapshot.id.as_str()
+        } else {
+            batch.unwrap_or(snapshot.id.as_str())
+        };
         response = response
-            .with_header(ID, id.as_str())
+            .with_header(ID, snapshot.id.as_str())
             .with_header("x-inertia-devtools-parent-out", parent)
             .with_header(header::CACHE_CONTROL, "no-store");
 
-        let redirect = ["x-inertia-location", "x-inertia-redirect", "location"]
-            .into_iter()
-            .find_map(|key| response.headers().get(key)?.to_str().ok())
-            .map(safe_url);
-        let values = page.as_ref().and_then(|page| page["props"].as_object());
-        let props: Map<String, Value> = values
-            .into_iter()
-            .flatten()
-            .map(|(key, _)| (key.clone(), json!({})))
-            .collect();
-        let request_body = if incoming.contains_key(header::TRANSFER_ENCODING)
-            || incoming.get(header::CONTENT_LENGTH).is_some_and(|value| value != "0")
-        {
-            json!({ "status": "omitted", "reason": "not-captured" })
-        } else {
-            json!({ "status": "empty" })
-        };
-        let response_body = match &page {
-            Some(page) => json!({ "status": "present", "value": page }),
-            None => {
-                json!({ "status": "omitted", "reason": if component.is_some() { "too-large" } else { "non-inertia-response" } })
-            }
-        };
-        let entry = json!({
-            "__meta": {
-                "id": id, "tabUuid": correlation(&incoming, "x-inertia-devtools-tab"), "batchId": batch,
-                "timestamp": timestamp.to_string(), "utime": timestamp.as_second() as f64 + f64::from(timestamp.subsec_nanosecond()) / 1e9,
-                "method": method.as_str(), "url": url, "component": component, "requestType": kind,
-                "status": response.status().as_u16(), "serverTimingMs": started.elapsed().as_secs_f64() * 1000.0,
-                "redirectLocation": redirect, "visitId": correlation(&incoming, "x-inertia-devtools-visit"),
-            },
-            "http": {
-                "requestHeaders": headers(&incoming), "responseHeaders": headers(response.headers()),
-                "requestBody": request_body, "responseBody": response_body,
-            },
-            "props": props, "propValues": values, "route": route, "renderSource": null, "componentPath": null,
-        });
-        let json = bytes::Bytes::from(entry.to_string());
-        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if entries.len() == MAX_ENTRIES {
-            entries.pop_front();
-        }
-        entries.push_back(Entry { id, started, json });
+        let json = build_entry(&snapshot, &response, &captured, kind, batch);
+        self.store(snapshot.id, snapshot.started, json);
+
         Ok(response)
     }
 }
 
 impl Recorder {
+    fn serve_entry(&self, request: &Request, id: &str) -> Response {
+        let body = (request.method() == Method::GET && id.len() == 32)
+            .then(|| self.read(id))
+            .flatten();
+
+        match body {
+            Some(body) => Response::new(body).with_header(header::CONTENT_TYPE, "application/json"),
+            None => Response::default().with_status(StatusCode::NOT_FOUND),
+        }
+        .with_header(header::CACHE_CONTROL, "no-store")
+    }
+
     fn read(&self, id: &str) -> Option<bytes::Bytes> {
         self.0
             .lock()
@@ -169,6 +155,83 @@ impl Recorder {
             .find(|entry| entry.id == id && entry.started.elapsed() < MAX_AGE)
             .map(|entry| entry.json.clone())
     }
+
+    fn store(&self, id: String, started: Instant, json: bytes::Bytes) {
+        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries.len() == MAX_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back(Entry { id, started, json });
+    }
+}
+
+fn build_entry(
+    snapshot: &Snapshot,
+    response: &Response,
+    captured: &Captured,
+    kind: &str,
+    batch: Option<&str>,
+) -> bytes::Bytes {
+    let incoming = &snapshot.headers;
+    let redirect = ["x-inertia-location", "x-inertia-redirect", "location"]
+        .into_iter()
+        .find_map(|key| response.headers().get(key)?.to_str().ok())
+        .map(safe_url);
+    let values = captured.page.as_ref().and_then(|page| page["props"].as_object());
+    let props: Map<String, Value> = values
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| (key.clone(), json!({})))
+        .collect();
+    let request_body = if incoming.contains_key(header::TRANSFER_ENCODING)
+        || incoming.get(header::CONTENT_LENGTH).is_some_and(|value| value != "0")
+    {
+        json!({ "status": "omitted", "reason": "not-captured" })
+    } else {
+        json!({ "status": "empty" })
+    };
+    let response_body = match &captured.page {
+        Some(page) => json!({ "status": "present", "value": page }),
+        None => {
+            let reason = if captured.component.is_some() {
+                "too-large"
+            } else {
+                "non-inertia-response"
+            };
+            json!({ "status": "omitted", "reason": reason })
+        }
+    };
+
+    let entry = json!({
+        "__meta": {
+            "id": snapshot.id,
+            "tabUuid": correlation(incoming, "x-inertia-devtools-tab"),
+            "batchId": batch,
+            "timestamp": snapshot.timestamp.to_string(),
+            "utime": snapshot.timestamp.as_second() as f64 + f64::from(snapshot.timestamp.subsec_nanosecond()) / 1e9,
+            "method": snapshot.method.as_str(),
+            "url": snapshot.url,
+            "component": captured.component,
+            "requestType": kind,
+            "status": response.status().as_u16(),
+            "serverTimingMs": snapshot.started.elapsed().as_secs_f64() * 1000.0,
+            "redirectLocation": redirect,
+            "visitId": correlation(incoming, "x-inertia-devtools-visit"),
+        },
+        "http": {
+            "requestHeaders": headers(incoming),
+            "responseHeaders": headers(response.headers()),
+            "requestBody": request_body,
+            "responseBody": response_body,
+        },
+        "props": props,
+        "propValues": values,
+        "route": captured.route,
+        "renderSource": null,
+        "componentPath": null,
+    });
+
+    bytes::Bytes::from(entry.to_string())
 }
 
 fn local(request: &Request) -> bool {
@@ -225,9 +288,7 @@ fn correlation<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
     let value = headers.get(key)?.to_str().ok()?;
     (!value.is_empty()
         && value.len() <= 256
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_: .".contains(&c) && c != b' '))
+        && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c)))
     .then_some(value)
 }
 

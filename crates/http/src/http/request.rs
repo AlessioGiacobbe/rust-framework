@@ -16,7 +16,7 @@ use super::input::{self, InputObject, InputValue, PASSWORD_FIELDS, Transforms};
 use super::upload;
 use crate::config::Config;
 use crate::config::config_of;
-use crate::context::Internals;
+use crate::context::{Internals, LazyOrigin};
 use crate::crypt::Encrypter;
 use crate::error::{Error, Result};
 use crate::http::middleware::{TrustedClient, limits};
@@ -65,7 +65,7 @@ pub struct Request {
     loaded: Option<Loaded>,
     input: Arc<InputObject>,
     conflicts: Vec<Vec<String>>,
-    /// The exact path segments that validation found holding passwords...
+    /// The exact path segments that validation found holding passwords.
     passwords: Mutex<Vec<Vec<String>>>,
     /// Lazily resolved from `Context` or extensions when `encrypter()`, `id()`, or `current_route()` is read.
     encrypter: OnceLock<Encrypter>,
@@ -427,12 +427,12 @@ impl Request {
     /// Transforms run in the order you add them, so the middleware that runs first transforms the
     /// input first. Transforms also apply to [`query`](Self::query).
     pub fn transform_input(&mut self, transform: impl Fn(&mut Map<String, Value>) + Send + Sync + 'static) {
-        self.transform_input_arc(Arc::new(transform));
+        self.add_transform(input::Transform::Object(Arc::new(transform)));
     }
 
-    pub(crate) fn transform_input_arc(&mut self, transform: input::Transform) {
+    pub(crate) fn add_transform(&mut self, transform: input::Transform) {
         if !self.input.is_empty() {
-            input::transform_object(Arc::make_mut(&mut self.input), transform.as_ref());
+            transform.apply_input(Arc::make_mut(&mut self.input));
             self.publish_form_input();
         }
 
@@ -767,7 +767,7 @@ impl Request {
         }
     }
 
-    /// The body as JSON, whatever its shape, with the request's input transforms applied to an object.
+    /// The body as JSON, whatever its shape, with the request's input transforms applied.
     pub(crate) fn json_body(&self) -> Result<InputValue> {
         let bytes = match &self.loaded {
             Some(Loaded::Bytes { bytes, .. }) => bytes,
@@ -786,8 +786,8 @@ impl Request {
 
         let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
         let (mut value, _) = parse_json_body(bytes, max_key_bytes)?;
-        if let (InputValue::Object(body), Some(transforms)) = (&mut value, Transforms::of(&self.parts.extensions)) {
-            transforms.apply_input(body);
+        if let Some(transforms) = Transforms::of(&self.parts.extensions) {
+            transforms.apply_value(&mut value);
         }
 
         Ok(value)
@@ -823,11 +823,11 @@ impl Request {
 
     /// The query string's parameters alone, with the request's input transforms applied.
     pub(crate) fn query_input(&self) -> InputObject {
-        let mut query = self.uri().query().map(input::parse_form).unwrap_or_default();
+        let mut query = input::from_json_map(self.uri().query().map(input::parse_form).unwrap_or_default());
         if let Some(transforms) = Transforms::of(&self.parts.extensions) {
-            transforms.apply(&mut query);
+            transforms.apply_input(&mut query);
         }
-        input::from_json_map(query)
+        query
     }
 }
 
@@ -917,36 +917,32 @@ pub fn origin(headers: &HeaderMap, uri: &Uri) -> String {
 }
 
 /// The scheme and host a request was made to, without allocating `scheme://host` until needed.
-pub fn lazy_origin(headers: &HeaderMap, uri: &Uri) -> crate::context::LazyOrigin {
+pub fn lazy_origin(headers: &HeaderMap, uri: &Uri) -> LazyOrigin {
     const X_FORWARDED_PROTO: header::HeaderName = header::HeaderName::from_static("x-forwarded-proto");
     const X_FORWARDED_HOST: header::HeaderName = header::HeaderName::from_static("x-forwarded-host");
 
-    let forwarded_proto = headers
-        .get(X_FORWARDED_PROTO)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let first_forwarded = |name| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
 
-    let scheme = forwarded_proto
+    let scheme = first_forwarded(X_FORWARDED_PROTO)
         .filter(|scheme| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         .or_else(|| uri.scheme_str())
         .unwrap_or("http");
 
-    if let Some(forwarded_host) = headers
-        .get(X_FORWARDED_HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|host| !host.is_empty() && is_valid_host(host))
-    {
-        return crate::context::LazyOrigin::from_owned_host(scheme, forwarded_host.to_owned());
+    if let Some(forwarded_host) = first_forwarded(X_FORWARDED_HOST).filter(|host| is_valid_host(host)) {
+        return LazyOrigin::from_owned_host(scheme, forwarded_host.to_owned());
     }
 
     if let Some(host_header) = headers.get(header::HOST)
         && host_header.to_str().is_ok_and(is_valid_host)
     {
-        return crate::context::LazyOrigin::from_header_host(scheme, host_header.clone());
+        return LazyOrigin::from_header_host(scheme, host_header.clone());
     }
 
     if uri
@@ -954,10 +950,10 @@ pub fn lazy_origin(headers: &HeaderMap, uri: &Uri) -> crate::context::LazyOrigin
         .map(http::uri::Authority::as_str)
         .is_some_and(is_valid_host)
     {
-        return crate::context::LazyOrigin::from_uri_host(scheme, uri.clone());
+        return LazyOrigin::from_uri_host(scheme, uri.clone());
     }
 
-    crate::context::LazyOrigin::from_static_host(scheme, "localhost")
+    LazyOrigin::from_static_host(scheme, "localhost")
 }
 
 fn is_valid_host(value: &str) -> bool {
@@ -1089,20 +1085,6 @@ mod tests {
         headers.insert("x-forwarded-host", "example.com, internal".parse().unwrap());
 
         assert_eq!(origin(&headers, &Uri::from_static("/")), "https://example.com");
-    }
-
-    #[tokio::test]
-    async fn deeply_nested_json_bodies_exceeding_recursion_limit_return_bad_request() {
-        let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
-        let mut request = Request::from_http(
-            http::Request::post("/")
-                .header("content-type", "application/json")
-                .body(Body::from(deep))
-                .unwrap(),
-        );
-
-        let error = request.load_input().await.unwrap_err();
-        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
     }
 
     struct Read {

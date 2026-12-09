@@ -1,4 +1,4 @@
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -362,6 +362,10 @@ pub(crate) fn from_raw_json(
         Invalid(serde_json::Error),
     }
 
+    fn invalid(message: &str) -> ParseError {
+        ParseError::Invalid(serde::de::Error::custom(message))
+    }
+
     impl From<serde_json::Error> for ParseError {
         fn from(error: serde_json::Error) -> Self {
             Self::Invalid(error)
@@ -426,7 +430,7 @@ pub(crate) fn from_raw_json(
                 Some(b'-' | b'0'..=b'9') => Ok(InputValue::Number(self.parse_number()?)),
                 Some(b'[') => self.parse_array(),
                 Some(b'{') => self.parse_object(),
-                _ => Err(ParseError::Invalid(serde::de::Error::custom("expected value"))),
+                _ => Err(invalid("expected value")),
             }
         }
 
@@ -469,19 +473,28 @@ pub(crate) fn from_raw_json(
             Ok(InputNumber(raw))
         }
 
-        fn parse_array(&mut self) -> Result<InputValue, ParseError> {
+        /// Step into an array or object, past its opening bracket.
+        fn open(&mut self) -> Result<(), ParseError> {
             if self.depth >= MAX_JSON_DEPTH {
-                return Err(ParseError::Invalid(serde::de::Error::custom(
-                    "recursion limit exceeded",
-                )));
+                return Err(invalid("recursion limit exceeded"));
             }
             self.depth += 1;
             self.pos += 1;
             self.skip_ws();
+            Ok(())
+        }
+
+        /// Step out of an array or object, past its closing bracket.
+        fn close(&mut self) {
+            self.pos += 1;
+            self.depth -= 1;
+        }
+
+        fn parse_array(&mut self) -> Result<InputValue, ParseError> {
+            self.open()?;
             let mut items = Vec::new();
             if self.peek() == Some(b']') {
-                self.pos += 1;
-                self.depth -= 1;
+                self.close();
                 return Ok(InputValue::Array(items));
             }
             loop {
@@ -493,41 +506,30 @@ pub(crate) fn from_raw_json(
                 match self.peek() {
                     Some(b',') => self.pos += 1,
                     Some(b']') => {
-                        self.pos += 1;
-                        self.depth -= 1;
+                        self.close();
                         return Ok(InputValue::Array(items));
                     }
-                    _ => return Err(ParseError::Invalid(serde::de::Error::custom("expected `,` or `]`"))),
+                    _ => return Err(invalid("expected `,` or `]`")),
                 }
             }
         }
 
         fn parse_object(&mut self) -> Result<InputValue, ParseError> {
-            if self.depth >= MAX_JSON_DEPTH {
-                return Err(ParseError::Invalid(serde::de::Error::custom(
-                    "recursion limit exceeded",
-                )));
-            }
-            self.depth += 1;
-            self.pos += 1;
-            self.skip_ws();
+            self.open()?;
             let mut map = InputObject::new();
             if self.peek() == Some(b'}') {
-                self.pos += 1;
-                self.depth -= 1;
+                self.close();
                 return Ok(InputValue::Object(map));
             }
             loop {
                 self.skip_ws();
                 if self.peek() != Some(b'"') {
-                    return Err(ParseError::Invalid(serde::de::Error::custom(
-                        "expected object key string",
-                    )));
+                    return Err(invalid("expected object key string"));
                 }
                 let key = self.parse_string()?;
                 self.skip_ws();
                 if self.peek() != Some(b':') {
-                    return Err(ParseError::Invalid(serde::de::Error::custom("expected `:`")));
+                    return Err(invalid("expected `:`"));
                 }
                 self.pos += 1;
                 let parent = self.enter(key.len())?;
@@ -538,11 +540,10 @@ pub(crate) fn from_raw_json(
                 match self.peek() {
                     Some(b',') => self.pos += 1,
                     Some(b'}') => {
-                        self.pos += 1;
-                        self.depth -= 1;
+                        self.close();
                         return Ok(InputValue::Object(map));
                     }
-                    _ => return Err(ParseError::Invalid(serde::de::Error::custom("expected `,` or `}`"))),
+                    _ => return Err(invalid("expected `,` or `}`")),
                 }
             }
         }
@@ -552,7 +553,7 @@ pub(crate) fn from_raw_json(
         let value = cursor.parse_value()?;
         cursor.skip_ws();
         if cursor.pos != cursor.src.len() {
-            return Err(ParseError::Invalid(serde::de::Error::custom("trailing characters")));
+            return Err(invalid("trailing characters"));
         }
         Ok(value)
     }
@@ -615,7 +616,7 @@ struct RawJsonInput<'a>(&'a InputValue);
 
 impl Serialize for RawJsonInput<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{Error as _, SerializeMap, SerializeSeq};
+        use serde::ser::{Error as _, SerializeSeq};
 
         match self.0 {
             InputValue::Null => serializer.serialize_unit(),
@@ -630,14 +631,22 @@ impl Serialize for RawJsonInput<'_> {
                 }
                 seq.end()
             }
-            InputValue::Object(object) => {
-                let mut map = serializer.serialize_map(Some(object.len()))?;
-                for (key, value) in object {
-                    map.serialize_entry(key, &RawJsonInput(value))?;
-                }
-                map.end()
-            }
+            InputValue::Object(object) => RawJsonObject(object).serialize(serializer),
         }
+    }
+}
+
+struct RawJsonObject<'a>(&'a InputObject);
+
+impl Serialize for RawJsonObject<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.0 {
+            map.serialize_entry(key, &RawJsonInput(value))?;
+        }
+        map.end()
     }
 }
 
@@ -646,20 +655,6 @@ pub(crate) fn to_raw_json_string(value: &InputValue) -> Option<String> {
 }
 
 pub(crate) fn object_to_raw_json_string(object: &InputObject) -> Option<String> {
-    struct RawJsonObject<'a>(&'a InputObject);
-
-    impl Serialize for RawJsonObject<'_> {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            use serde::ser::SerializeMap;
-
-            let mut map = serializer.serialize_map(Some(self.0.len()))?;
-            for (key, value) in self.0 {
-                map.serialize_entry(key, &RawJsonInput(value))?;
-            }
-            map.end()
-        }
-    }
-
     serde_json::to_string(&RawJsonObject(object)).ok()
 }
 
@@ -801,7 +796,7 @@ fn record_conflict(conflicts: &mut Vec<Vec<String>>, path: Vec<String>) {
 
 /// Applies a JSON-map transform to the non-file entries of `input`, keeping any uploaded files in
 /// place.
-pub(crate) fn transform_object(input: &mut InputObject, transform: &(dyn Fn(&mut Map<String, Value>) + Send + Sync)) {
+fn transform_object(input: &mut InputObject, transform: &dyn Fn(&mut Map<String, Value>)) {
     let mut json = to_json_map(input);
     transform(&mut json);
     sync_json_object(input, json);
@@ -864,7 +859,128 @@ fn preserve_files(value: &mut InputValue) -> bool {
 /// old input.
 pub(crate) const PASSWORD_FIELDS: [&str; 3] = ["password", "password_confirmation", "current_password"];
 
-pub(crate) type Transform = Arc<dyn Fn(&mut Map<String, Value>) + Send + Sync>;
+type StringTransform = dyn Fn(&str, &mut InputValue) + Send + Sync;
+type ObjectTransform = dyn Fn(&mut Map<String, Value>) + Send + Sync;
+
+/// `Strings` rewrites each string by its dot path, so it also reaches JSON lists and single values,
+/// which Laravel keys as the list's items: `0`, `1`, and so on.
+/// `Object` holds a [`Request::transform_input`](crate::http::Request::transform_input) closure,
+/// which sees only an object's fields.
+#[derive(Clone)]
+pub(crate) enum Transform {
+    Strings(Arc<StringTransform>),
+    Object(Arc<ObjectTransform>),
+}
+
+impl Transform {
+    #[cfg(test)]
+    pub(crate) fn apply_value(&self, value: &mut InputValue) {
+        apply_transforms(std::slice::from_ref(self), value);
+    }
+
+    pub(crate) fn apply_input(&self, input: &mut InputObject) {
+        apply_input_transforms(std::slice::from_ref(self), input);
+    }
+}
+
+fn apply_transforms(transforms: &[Transform], value: &mut InputValue) {
+    match value {
+        InputValue::Object(input) => apply_input_transforms(transforms, input),
+        InputValue::Array(_) | InputValue::String(_) => {
+            let mut i = 0;
+            while i < transforms.len() {
+                if matches!(transforms[i], Transform::Strings(_)) {
+                    let end = i + transforms[i..]
+                        .iter()
+                        .take_while(|transform| matches!(transform, Transform::Strings(_)))
+                        .count();
+                    let batch = &transforms[i..end];
+                    match value {
+                        InputValue::Array(_) => each_string(value, &mut String::new(), false, batch),
+                        InputValue::String(_) => run_string_transforms("0", value, batch),
+                        _ => break,
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_input_transforms(transforms: &[Transform], input: &mut InputObject) {
+    let mut i = 0;
+    while i < transforms.len() {
+        if matches!(transforms[i], Transform::Strings(_)) {
+            let end = i + transforms[i..]
+                .iter()
+                .take_while(|transform| matches!(transform, Transform::Strings(_)))
+                .count();
+            each_field_string(input, &mut String::new(), false, &transforms[i..end]);
+            i = end;
+        } else {
+            let end = i + transforms[i..]
+                .iter()
+                .take_while(|transform| matches!(transform, Transform::Object(_)))
+                .count();
+            let batch = &transforms[i..end];
+            transform_object(input, &|json| {
+                for transform in batch {
+                    if let Transform::Object(f) = transform {
+                        f(json);
+                    }
+                }
+            });
+            i = end;
+        }
+    }
+}
+
+fn run_string_transforms(path: &str, value: &mut InputValue, transforms: &[Transform]) {
+    for transform in transforms {
+        if let Transform::Strings(f) = transform {
+            f(path, value);
+            if !matches!(value, InputValue::String(_)) {
+                break;
+            }
+        }
+    }
+}
+
+fn each_string(value: &mut InputValue, path: &mut String, nested: bool, transforms: &[Transform]) {
+    match value {
+        InputValue::String(_) => run_string_transforms(path, value, transforms),
+        InputValue::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                each_child_string(item, index, path, nested, transforms);
+            }
+        }
+        InputValue::Object(fields) => each_field_string(fields, path, nested, transforms),
+        _ => {}
+    }
+}
+
+fn each_field_string(fields: &mut InputObject, path: &mut String, nested: bool, transforms: &[Transform]) {
+    for (key, item) in fields.iter_mut() {
+        each_child_string(item, key, path, nested, transforms);
+    }
+}
+
+fn each_child_string(
+    item: &mut InputValue,
+    key: impl fmt::Display,
+    path: &mut String,
+    nested: bool,
+    transforms: &[Transform],
+) {
+    let parent = path.len();
+    let separator = if nested { "." } else { "" };
+    let _ = write!(path, "{separator}{key}");
+    each_string(item, path, true, transforms);
+    path.truncate(parent);
+}
 
 #[derive(Clone, Default)]
 pub struct Transforms(Vec<Transform>);
@@ -878,19 +994,12 @@ impl Transforms {
         self.0.push(transform);
     }
 
-    pub(crate) fn apply(&self, input: &mut Map<String, Value>) {
-        for transform in &self.0 {
-            transform(input);
-        }
+    pub(crate) fn apply_value(&self, value: &mut InputValue) {
+        apply_transforms(&self.0, value);
     }
 
     pub(crate) fn apply_input(&self, input: &mut InputObject) {
-        if self.0.is_empty() {
-            return;
-        }
-        let mut json = to_json_map(input);
-        self.apply(&mut json);
-        sync_json_object(input, json);
+        apply_input_transforms(&self.0, input);
     }
 }
 
@@ -1172,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn from_raw_json_preserves_numbers_escapes_and_enforces_depth_in_linear_time() {
+    fn from_raw_json_preserves_number_text_and_escapes_and_limits_depth() {
         let json = r#"{
             "plain": "hello",
             "escaped": "line1\n\u0024ok",
@@ -1215,8 +1324,8 @@ mod tests {
     #[test]
     fn from_raw_json_counts_nested_key_bytes_and_restores_sibling_prefixes() {
         let json = r#"{"outer":{"inner":[10,20]},"sibling":[0,0,0]}"#;
-        // outer (5) + outer.inner (11) + outer.inner.0 (13) + outer.inner.1 (13)
-        // + sibling (7) + sibling.0 (9) + sibling.1 (9) + sibling.2 (9) = 76
+        // outer (5) + outer.inner (11) + outer.inner.0 (13) + outer.inner.1 (13)...
+        // + sibling (7) + sibling.0 (9) + sibling.1 (9) + sibling.2 (9) = 76...
         let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
         let (_, key_bytes) = from_raw_json(raw, Some(76)).unwrap();
         assert_eq!(key_bytes, 76);

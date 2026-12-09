@@ -77,7 +77,7 @@ pub(crate) fn expand_tool_list(items: impl IntoIterator<Item = Expr>) -> proc_ma
 
 fn expand_tables() -> proc_macro2::TokenStream {
     quote! {
-        pub async fn migrate(tx: &mut ::laravel::db::AnyTransaction<'_>) -> ::laravel::Result<()> {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
             tx.schema()
                 .create("agent_conversations", |table| {
                     table.string("id").length(36).primary();

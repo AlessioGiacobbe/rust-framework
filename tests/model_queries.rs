@@ -304,3 +304,44 @@ async fn models_read_rows_after_a_column_is_added(app: Application) -> laravel::
     })
     .await
 }
+
+/// A `select *` that a PostgreSQL connection prepared before a column was added prepares again,
+/// instead of failing with "cached plan must not change result type".
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn tables_read_rows_after_a_column_is_added() -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct Track {
+        title: String,
+    }
+
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let mut connection = crate::support::fresh_database(&url, "laravel_table_added_column").await?;
+    connection.max_connections = 1;
+    app(connection)
+        .scope(async || {
+            create_songs().await?;
+            let titles = async || -> laravel::Result<Vec<String>> {
+                let tracks: Vec<Track> = db::table("songs")
+                    .filter(db::col("plays").gt(0))
+                    .order_by("id")
+                    .get()
+                    .await?;
+                Ok(tracks.into_iter().map(|track| track.title).collect())
+            };
+            assert_eq!(titles().await?, ["One", "Two", "Four"]);
+
+            db::default_connection()?
+                .schema()
+                .alter("songs", |table| {
+                    table.string("genre").nullable();
+                })
+                .await?;
+
+            assert_eq!(titles().await?, ["One", "Two", "Four"]);
+
+            Ok(())
+        })
+        .await
+}
