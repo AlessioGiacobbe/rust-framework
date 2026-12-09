@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::time::Duration;
 
 use futures_util::stream::BoxStream;
 use jiff::Timestamp;
@@ -66,15 +67,20 @@ impl MySqlConn {
             broken: false,
         };
 
-        wrapper.execute_simple("SET time_zone = '+00:00'").await?;
-        if !options.charset.eq_ignore_ascii_case("utf8mb4") && !options.charset.is_empty() {
-            let safe_charset = options.charset.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if safe_charset {
-                wrapper
-                    .execute_simple(&format!("SET NAMES {}", options.charset))
-                    .await?;
+        tokio::time::timeout_at(deadline, async {
+            wrapper.execute_simple("SET time_zone = '+00:00'").await?;
+            if !options.charset.eq_ignore_ascii_case("utf8mb4") && !options.charset.is_empty() {
+                let safe_charset = options.charset.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if safe_charset {
+                    wrapper
+                        .execute_simple(&format!("SET NAMES {}", options.charset))
+                        .await?;
+                }
             }
-        }
+            Ok::<_, DatabaseError>(())
+        })
+        .await
+        .map_err(|_| DatabaseError::PoolTimedOut)??;
 
         Ok(wrapper)
     }
@@ -88,7 +94,7 @@ impl MySqlConn {
     }
 
     pub(crate) async fn close(self) {
-        let _ = self.conn.disconnect().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.conn.disconnect()).await;
     }
 
     pub(crate) async fn execute_simple(&mut self, sql: &str) -> Result<DriverResult, DatabaseError> {

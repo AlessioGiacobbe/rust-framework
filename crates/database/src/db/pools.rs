@@ -21,6 +21,9 @@ use super::routing::RoutingState;
 /// How long a pooled connection may sit idle before it's pinged on checkout.
 const PING_IDLE_AFTER: Duration = Duration::from_mins(1);
 
+/// Maximum time an idle-connection ping waits before the connection is discarded.
+const PING_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long a test waits for its one connection, which only an unfinished transaction or query
 /// can hold.
 const TEST_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -75,6 +78,8 @@ pub(crate) struct Pool {
     acquire_timeout: Duration,
     idle_timeout: Option<Duration>,
     max_lifetime: Option<Duration>,
+    ping_idle_after: Duration,
+    ping_timeout: Duration,
     test_pinned: bool,
     pg_checkout_savepoint: bool,
     sqlite_in_memory: bool,
@@ -105,6 +110,8 @@ impl Pool {
             acquire_timeout,
             idle_timeout,
             max_lifetime,
+            ping_idle_after: PING_IDLE_AFTER,
+            ping_timeout: PING_TIMEOUT,
             test_pinned,
             pg_checkout_savepoint,
             sqlite_in_memory,
@@ -182,6 +189,11 @@ impl Pool {
             drop(conns);
             self.finish_closes(count);
         }
+    }
+
+    fn close_in_background(self: &Arc<Self>, conn: DriverConn) {
+        self.state().in_flight_closes += 1;
+        self.spawn_close(vec![conn]);
     }
 
     fn retire(self: &Arc<Self>) {
@@ -291,7 +303,7 @@ impl Pool {
                 } else {
                     let sql = super::transaction::rollback_savepoint_sql(depth);
                     if entry.conn.execute_simple(&sql).await.is_err() {
-                        entry.conn.close().await;
+                        self.close_in_background(entry.conn);
                         if self.test_pinned {
                             return Err(DatabaseError::Protocol(
                                 "failed to roll back abandoned transaction on pinned test connection".into(),
@@ -302,37 +314,55 @@ impl Pool {
                 }
             }
 
-            if !self.test_pinned && entry.idle_since.elapsed(now) > PING_IDLE_AFTER && entry.conn.ping().await.is_err()
-            {
-                entry.conn.close().await;
-                continue;
+            if !self.test_pinned && entry.idle_since.elapsed(now) > self.ping_idle_after {
+                let ping_deadline = (tokio::time::Instant::now() + self.ping_timeout).min(deadline);
+                match tokio::time::timeout_at(ping_deadline, entry.conn.ping()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        self.close_in_background(entry.conn);
+                        continue;
+                    }
+                    Err(_) => {
+                        self.close_in_background(entry.conn);
+                        if ping_deadline >= deadline || tokio::time::Instant::now() >= deadline {
+                            return Err(DatabaseError::PoolTimedOut);
+                        }
+                        continue;
+                    }
+                }
             }
 
             return Ok(self.checkout(entry.conn, entry.created_at, permit));
         }
 
         let mut conn = DriverConn::connect(&self.options, deadline).await?;
-        for statement in self.init_sql.iter() {
-            if let Err(error) = conn.execute_simple(statement.as_str()).await {
-                conn.close().await;
+        let setup = tokio::time::timeout_at(deadline, async {
+            for statement in self.init_sql.iter() {
+                conn.execute_simple(statement.as_str()).await?;
+            }
+            if self.test_pinned {
+                conn.execute_simple("BEGIN").await?;
+            }
+            if self.pg_checkout_savepoint {
+                conn.execute_simple(CHECKOUT_SAVEPOINT).await?;
+            }
+            Ok::<_, DatabaseError>(())
+        })
+        .await;
+        match setup {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.close_in_background(conn);
                 return Err(error);
             }
-        }
-        if self.test_pinned
-            && let Err(error) = conn.execute_simple("BEGIN").await
-        {
-            conn.close().await;
-            return Err(error);
-        }
-        if self.pg_checkout_savepoint
-            && let Err(error) = conn.execute_simple(CHECKOUT_SAVEPOINT).await
-        {
-            conn.close().await;
-            return Err(error);
+            Err(_) => {
+                self.close_in_background(conn);
+                return Err(DatabaseError::PoolTimedOut);
+            }
         }
 
         if self.is_closed() {
-            conn.close().await;
+            self.close_in_background(conn);
             return Err(DatabaseError::PoolClosed);
         }
 
@@ -876,5 +906,217 @@ mod tests {
             system: now.system - Duration::from_hours(1),
         };
         assert_eq!(now.elapsed(after_step_back), Duration::from_mins(2));
+    }
+
+    #[cfg(feature = "database-postgres")]
+    mod postgres_timeouts {
+        use super::*;
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        use crate::config::database::{PostgresOptions, SslMode};
+
+        #[derive(Clone, Copy)]
+        enum Behavior {
+            StallFirstConnAfterSetup,
+            StallAfterQuery(usize),
+        }
+
+        const PG_AUTH_AND_READY: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'];
+        const PG_EMPTY_QUERY_READY: &[u8] = &[b'I', 0, 0, 0, 4, b'Z', 0, 0, 0, 5, b'I'];
+        const PG_COMMAND_COMPLETE_READY: &[u8] = &[b'C', 0, 0, 0, 7, b'O', b'K', 0, b'Z', 0, 0, 0, 5, b'I'];
+
+        async fn spawn_pg_server(behavior: Behavior) -> (u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&connections);
+
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let conn_index = counter.fetch_add(1, Ordering::AcqRel);
+                    tokio::spawn(async move {
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let startup_len = u32::from_be_bytes(len_buf) as usize;
+                        let mut startup = vec![0u8; startup_len.saturating_sub(4)];
+                        if stream.read_exact(&mut startup).await.is_err() {
+                            return;
+                        }
+
+                        if stream.write_all(PG_AUTH_AND_READY).await.is_err() {
+                            return;
+                        }
+
+                        let mut query_index = 0usize;
+                        let mut header = [0u8; 5];
+                        while stream.read_exact(&mut header).await.is_ok() {
+                            let msg_len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
+                            let mut body = vec![0u8; msg_len.saturating_sub(4)];
+                            if stream.read_exact(&mut body).await.is_err() {
+                                return;
+                            }
+                            if header[0] == b'X' {
+                                return;
+                            }
+                            if header[0] != b'Q' {
+                                continue;
+                            }
+
+                            let should_stall = match behavior {
+                                Behavior::StallFirstConnAfterSetup => conn_index == 0 && query_index >= 1,
+                                Behavior::StallAfterQuery(after) => query_index >= after,
+                            };
+                            query_index += 1;
+
+                            if should_stall {
+                                std::future::pending::<()>().await;
+                            }
+
+                            let reply = if body == [0] {
+                                PG_EMPTY_QUERY_READY
+                            } else {
+                                PG_COMMAND_COMPLETE_READY
+                            };
+                            if stream.write_all(reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+
+            (port, connections, task)
+        }
+
+        fn test_pool(
+            port: u16,
+            init_sql: Vec<SqlStr>,
+            acquire_timeout: Duration,
+            ping_idle_after: Duration,
+            ping_timeout: Duration,
+        ) -> Arc<Pool> {
+            let mut pg = PostgresOptions::new();
+            pg.host = "127.0.0.1".into();
+            pg.port = port;
+            pg.ssl_mode = SslMode::Disable;
+
+            let mut pool = Pool::new(
+                DriverOptions::Postgres(pg),
+                Arc::new(init_sql),
+                2,
+                acquire_timeout,
+                None,
+                None,
+                false,
+            );
+            Arc::get_mut(&mut pool).unwrap().ping_idle_after = ping_idle_after;
+            Arc::get_mut(&mut pool).unwrap().ping_timeout = ping_timeout;
+            pool
+        }
+
+        #[tokio::test]
+        async fn stalled_idle_ping_discards_the_connection_and_reconnects() {
+            let (port, connections, server) = spawn_pg_server(Behavior::StallFirstConnAfterSetup).await;
+            let pool = test_pool(
+                port,
+                Vec::new(),
+                Duration::from_secs(5),
+                Duration::from_millis(20),
+                Duration::from_millis(150),
+            );
+
+            let mut first = pool
+                .acquire(tokio::time::Instant::now() + pool.acquire_timeout)
+                .await
+                .unwrap();
+            first.mark_clean();
+            drop(first);
+
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let started = Instant::now();
+            let second = pool.acquire(tokio::time::Instant::now() + pool.acquire_timeout).await;
+            assert!(second.is_ok(), "expected reconnect after stalled ping, got {second:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "reconnect waited {:?} instead of timing out the ping at 150ms",
+                started.elapsed()
+            );
+            assert_eq!(connections.load(Ordering::Acquire), 2);
+
+            drop(second);
+            pool.close().await;
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn stalled_idle_ping_stops_at_a_shorter_acquire_deadline() {
+            let (port, connections, server) = spawn_pg_server(Behavior::StallFirstConnAfterSetup).await;
+            let pool = test_pool(
+                port,
+                Vec::new(),
+                Duration::from_millis(150),
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            );
+
+            let mut first = pool
+                .acquire(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            first.mark_clean();
+            drop(first);
+
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let started = Instant::now();
+            let result = pool.acquire(tokio::time::Instant::now() + pool.acquire_timeout).await;
+            assert!(matches!(result, Err(DatabaseError::PoolTimedOut)), "got {result:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "acquire waited {:?} past its 150ms deadline",
+                started.elapsed()
+            );
+            assert_eq!(connections.load(Ordering::Acquire), 1);
+
+            pool.close().await;
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn stalled_post_connect_setup_stops_at_the_acquire_deadline() {
+            for (behavior, init_sql) in [
+                (Behavior::StallAfterQuery(0), Vec::new()),
+                (Behavior::StallAfterQuery(1), vec![SqlStr::from_static("SELECT 1")]),
+            ] {
+                let (port, _, server) = spawn_pg_server(behavior).await;
+                let pool = test_pool(
+                    port,
+                    init_sql,
+                    Duration::from_millis(150),
+                    PING_IDLE_AFTER,
+                    PING_TIMEOUT,
+                );
+
+                let started = Instant::now();
+                let result = pool.acquire(tokio::time::Instant::now() + pool.acquire_timeout).await;
+                assert!(matches!(result, Err(DatabaseError::PoolTimedOut)), "got {result:?}");
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "setup waited {:?} past its 150ms deadline",
+                    started.elapsed()
+                );
+
+                pool.close().await;
+                server.abort();
+            }
+        }
     }
 }
