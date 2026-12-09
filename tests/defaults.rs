@@ -158,7 +158,7 @@ async fn options_requests_that_arent_preflights_reach_the_router() {
     app.request(laravel::http::Method::OPTIONS, "/api/users")
         .await
         .assert_ok()
-        .assert_header("allow", "GET,HEAD");
+        .assert_header("allow", "GET, HEAD");
 }
 
 #[tokio::test]
