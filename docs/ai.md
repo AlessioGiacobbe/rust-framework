@@ -610,48 +610,30 @@ Anthropic translates these flags into ephemeral `cache_control` breakpoints, and
 <a name="structured-output"></a>
 ## Structured output
 
-When your application needs typed data instead of prose, derive `ai::Schema` on a `Serialize` and `Deserialize` struct or enum and set `type Output` on your agent. Laravel generates a strict JSON Schema from the type, sends it to the model, parses the reply, and checks any `#[validate(..)]` constraints at runtime:
+Free-form text works well for chat replies, but many workflows need structured data your application can branch on or store in a database, like summarizing an incoming support ticket with a confidence score and an optional assignee. Parsing those values out of prose is brittle, so Laravel lets you ask the model for a typed Rust struct instead.
+
+Derive `ai::Schema` on a `Serialize` and `Deserialize` struct and pass it to `output` in `#[ai::agent]`. Laravel generates a strict JSON Schema from your struct, sends it to the model, and parses the reply into your type:
 
 ```rust
-use laravel::ai::{self, Agent, Schema};
+use laravel::ai::{self, Schema};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Schema)]
 pub struct TicketTriage {
-    /// Priority bucket for the ticket.
-    pub priority: Priority,
-    /// Confidence score from 0 to 100.
-    #[validate(min = 0, max = 100)]
-    pub confidence: u8,
-    /// One-sentence summary for the queue view.
-    #[validate(min_length = 5, max_length = 140)]
     pub summary: String,
-    /// Optional team handle if an owner is obvious.
+    pub confidence: u8,
     pub assignee: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
-#[serde(rename_all = "snake_case")]
-pub enum Priority {
-    Low,
-    Normal,
-    Urgent,
-}
-
-#[derive(Default)]
+#[ai::agent(
+    model = "claude-sonnet-5-5",
+    instructions = "Classify incoming customer support tickets.",
+    output = TicketTriage,
+)]
 pub struct TriageAgent;
-
-#[ai::agent(model = "claude-sonnet-5-5")]
-impl Agent for TriageAgent {
-    type Output = TicketTriage;
-
-    fn instructions(&self) -> String {
-        "Classify incoming customer support tickets.".into()
-    }
-}
 ```
 
-Calling `TriageAgent.prompt(...)` returns `Response<TicketTriage>`, so `response.output` is already a validated `TicketTriage`:
+Calling `TriageAgent.prompt(...)` returns `Response<TicketTriage>`, so `response.output` is already a typed `TicketTriage`:
 
 ```rust
 let triage = TriageAgent
@@ -660,7 +642,9 @@ let triage = TriageAgent
     .output;
 ```
 
-You may also request structured output on an ad-hoc `ai::agent` call with `output::<T>()`:
+#### Ad-hoc structured output
+
+When you don't need a reusable agent struct, you can request structured output on a one-off `ai::agent` call with `output::<T>()`:
 
 ```rust
 let triage = ai::agent("Classify incoming customer support tickets.")
@@ -670,7 +654,52 @@ let triage = ai::agent("Classify incoming customer support tickets.")
     .output;
 ```
 
-Doc comments on fields and enum variants become JSON Schema `description` fields for the model. `Option<T>` fields are omitted from `required`. Supported `#[validate(..)]` keywords are `min` (or `min_value`), `max` (or `max_value`), `min_length`, `max_length`, `min_items`, `max_items`, and `pattern`.
+#### Enums and field descriptions
+
+Enums deriving `ai::Schema` can be used as fields inside an output struct (or as the top-level output itself), respecting standard Serde attributes like `#[serde(rename_all = "snake_case")]`:
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Low,
+    Normal,
+    Urgent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+pub struct TicketTriage {
+    pub priority: Priority,
+    pub summary: String,
+}
+```
+
+When a field or enum variant needs extra guidance beyond its name and type, add a doc comment. Laravel includes doc comments as JSON Schema `description` fields for the model:
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+pub struct TicketTriage {
+    /// Lowercase team handle without a leading `@`, like "billing" or "infra".
+    pub assignee: Option<String>,
+}
+```
+
+#### Validating model output
+
+Your Rust types already enforce a strong baseline schema: non-optional fields are marked `required` (while `Option<T>` fields are optional), numbers and booleans must match their types, and enums are restricted to their declared variants.
+
+When you need tighter bounds than the type system expresses, add `#[validate(..)]` attributes to your fields. Supported constraints are `min` (or `min_value`), `max` (or `max_value`), `min_length`, `max_length`, `min_items`, `max_items`, and `pattern`:
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize, Schema)]
+pub struct TicketTriage {
+    #[validate(min_length = 5, max_length = 140)]
+    pub summary: String,
+    #[validate(min = 0, max = 100)]
+    pub confidence: u8,
+    pub assignee: Option<String>,
+}
+```
 
 If the model returns malformed JSON or violates a `#[validate(..)]` constraint, Laravel automatically appends the validation error and retries once when step budget remains. If the retry also fails, the call returns an `ai::InvalidOutput` error.
 
