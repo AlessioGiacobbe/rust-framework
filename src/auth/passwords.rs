@@ -126,7 +126,7 @@ impl<U: Authenticatable, S: Send + Sync> FromRequestParts<S> for Passwords<U> {
 }
 
 impl<U: Authenticatable> Passwords<U> {
-    /// Emails a reset link to the user who logs in as `email`, if that user exists.
+    /// Emails a reset link to the user with `email`, if that user exists.
     ///
     /// The link opens the handler marked
     /// [`#[laravel::auth::page(reset_password)]`](macro@super::page), with the token as the
@@ -134,7 +134,7 @@ impl<U: Authenticatable> Passwords<U> {
     /// [`ResetPasswordEmail`] to `mail::to(&user)`, so `&U` must convert into an [`Address`]. The
     /// queue keeps the email encrypted, and the response doesn't wait for the mail provider.
     ///
-    /// It does nothing when the provider's [`find_for_login`](super::UserProvider::find_for_login)
+    /// It does nothing when the provider's [`find_by_email`](super::UserProvider::find_by_email)
     /// doesn't find the user, or when the user was sent a link in the last 60 seconds. It returns
     /// the same result in every case, so the response doesn't reveal who has an account. A new
     /// link replaces the user's previous link, so only the newest link works.
@@ -166,7 +166,7 @@ impl<U: Authenticatable> Passwords<U> {
         .await
     }
 
-    /// Creates a reset token for the user who logs in as `email`, and passes the user and the
+    /// Creates a reset token for the user with `email`, and passes the user and the
     /// token to `send`, which emails the user a link containing the token and `email`. Use it
     /// instead of [`send_reset_link`](Self::send_reset_link) to build the link yourself or to send
     /// an email of your own.
@@ -189,7 +189,7 @@ impl<U: Authenticatable> Passwords<U> {
         F: FnOnce(U, String) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
     {
-        let Some(user) = self.provider.find_for_login(email).await? else {
+        let Some(user) = self.provider.find_by_email(email).await? else {
             return Ok(());
         };
         let key = self.key(&user)?;
@@ -221,7 +221,7 @@ impl<U: Authenticatable> Passwords<U> {
         Ok(())
     }
 
-    /// Returns the user who logs in as `email`, if `token` is their current reset token and was
+    /// Returns the user with `email`, if `token` is their current reset token and was
     /// sent for `email`. Returns `None` when the provider doesn't find the user, or when the token
     /// is wrong, used, replaced, older than 60 minutes, or was sent for another email.
     ///
@@ -232,7 +232,7 @@ impl<U: Authenticatable> Passwords<U> {
     ///
     /// Fails when the provider or the cache fails.
     pub async fn validate(&self, email: &str, token: &str) -> Result<Option<U>> {
-        let Some(user) = self.provider.find_for_login(email).await? else {
+        let Some(user) = self.provider.find_by_email(email).await? else {
             return Ok(None);
         };
         let Some(entry) = self.cache.get::<Entry>(&self.key(&user)?).await? else {
@@ -242,7 +242,7 @@ impl<U: Authenticatable> Passwords<U> {
         Ok(super::signed(&self.encrypter, &signed_value(token, email), &entry.hash).then_some(user))
     }
 
-    /// Resets the password of the user who logs in as `email`, if `token` is their current reset
+    /// Resets the password of the user with `email`, if `token` is their current reset
     /// token as [`validate`](Self::validate) checks it, and returns the user.
     ///
     /// `reset` hashes the password and deletes the token, so the link works once. It then stores
