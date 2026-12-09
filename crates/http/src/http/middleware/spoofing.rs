@@ -42,8 +42,6 @@ impl Middleware for SpoofMethods {
     }
 }
 
-/// Reading the body here happens before routing, so it gets the `server` config section's
-/// `body_timeout` in all, and a client sending its body a byte at a time can't stretch it out.
 async fn spoofed_in_time(request: &mut Request) -> Result<Option<Method>> {
     let timeout = *request.shared_config().server.body_timeout;
 

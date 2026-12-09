@@ -68,12 +68,6 @@ impl Listener for LimitedListener {
     }
 }
 
-/// Serve `router` on `listener` until `shutdown` completes, then wait for the open connections to
-/// finish their requests.
-///
-/// A connection that sends no request head within `idle`, or that sits idle between requests for
-/// that long, is closed. Reading a request's body fails when the client sends none of it for
-/// `body_timeout`. Pass `None` to wait forever.
 pub(super) async fn serve(
     mut listener: LimitedListener,
     router: axum::Router,
@@ -115,7 +109,6 @@ pub(super) async fn serve(
             .unwrap_or_else(|never| match never {})
             .map_request(move |request: Request<Incoming>| {
                 request.map(|body| match body_timeout {
-                    // A request without a body, such as most `GET`s, has nothing to wait for...
                     Some(timeout) if !body.is_end_stream() => Body::new(TimedBody::new(body, timeout)),
                     _ => Body::new(body),
                 })
@@ -146,11 +139,6 @@ pub(super) async fn serve(
     Ok(())
 }
 
-/// A request body whose reads fail with a [`BodyTimedOut`] error when the client sends nothing for
-/// `timeout`, so a client that stops sending its body can't hold the connection.
-///
-/// The timer runs only while a read waits for the client, so a handler that reads the body late,
-/// or slowly, doesn't fail because of its own pace.
 struct TimedBody {
     body: Option<Incoming>,
     timeout: Duration,

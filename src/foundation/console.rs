@@ -1282,7 +1282,6 @@ mod tests {
                         route.post("/ignore", || async { "ignored" });
                         route.post("/read", |mut request: Request| async move {
                             request.load_input().await?;
-                            // Longer than a read may wait, to show no timer is left behind...
                             tokio::time::sleep(Duration::from_millis(300)).await;
                             Ok::<_, crate::Error>("read")
                         });
@@ -1307,7 +1306,6 @@ mod tests {
             stream
         }
 
-        /// The response's status line, if one arrives within `wait`.
         async fn status_line(stream: &mut TcpStream, wait: Duration) -> Option<String> {
             let mut buffer = [0; 12];
             tokio::time::timeout(wait, stream.read_exact(&mut buffer))
@@ -1317,7 +1315,6 @@ mod tests {
             Some(String::from_utf8_lossy(&buffer).into_owned())
         }
 
-        /// Everything the server sends until it closes the connection, which it must within `wait`.
         async fn until_closed(stream: &mut TcpStream, wait: Duration) -> String {
             let mut received = Vec::new();
             let _ = tokio::time::timeout(wait, stream.read_to_end(&mut received))
@@ -1365,7 +1362,6 @@ mod tests {
         async fn the_wait_starts_when_the_handler_reads_the_body() {
             let (address, stop, server) = serving(app(Duration::from_millis(200))).await;
 
-            // The handler starts reading at 300 milliseconds, and the body arrives 50 after...
             let mut stream = connect(
                 address,
                 b"POST /late HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n",
@@ -1405,7 +1401,6 @@ mod tests {
                 b"POST /ignore HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1000\r\n\r\n",
             )
             .await;
-            // One byte every 50 milliseconds never lets a single read wait 300 milliseconds...
             let (mut reader, mut writer) = stream.into_split();
             let trickle = tokio::spawn(async move {
                 for _ in 0..1000 {

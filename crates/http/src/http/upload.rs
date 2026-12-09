@@ -392,16 +392,6 @@ fn multipart_error(error: &multer::Error, limit: usize) -> Error {
 
 const PEEKED: usize = 64 * 1024;
 
-/// A text field of a multipart body, such as `_method` or `_token`, when the field comes before
-/// any file. Reading the field doesn't consume the body. The returned body replays the bytes
-/// already read, followed by the rest. That way, middleware writes no files, and the route reads
-/// the upload once, under its own limit, even through an extractor that streams it.
-///
-/// One parser reads the body as it arrives, so each byte is parsed once, however the client
-/// splits the body into chunks.
-///
-/// Fails with `408 Request Timeout` when the body stops arriving for the `server` config section's
-/// `body_timeout`. Any other error in the body is left for the next reader.
 pub async fn peek_field(body: Body, content_type: &str, name: &str) -> Result<(Option<String>, Body)> {
     let Ok(boundary) = multer::parse_boundary(content_type) else {
         return Ok((None, body));

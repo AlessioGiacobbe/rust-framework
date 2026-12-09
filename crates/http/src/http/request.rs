@@ -312,11 +312,6 @@ impl Request {
         self.loaded.is_none() && self.body_kind() == BodyKind::Multipart
     }
 
-    /// A text field of an unread multipart body, read without consuming the body, so no files are
-    /// written. Returns `None` when the body isn't an unread multipart body or has no such field.
-    ///
-    /// Fails with `408 Request Timeout` when the body stops arriving for the `server` config
-    /// section's `body_timeout`.
     pub(crate) async fn peek_field(&mut self, name: &str) -> Result<Option<String>> {
         if !self.has_unread_multipart() {
             return Ok(None);
@@ -887,8 +882,6 @@ pub(crate) fn is_over_limit(error: &(dyn StdError + 'static)) -> bool {
     std::iter::successors(Some(error), |&error| error.source()).any(<dyn StdError>::is::<LengthLimitError>)
 }
 
-/// The error reading a request's body fails with when the client stops sending it for the
-/// `server` config section's `body_timeout`.
 #[derive(Debug)]
 pub struct BodyTimedOut;
 
@@ -900,19 +893,14 @@ impl fmt::Display for BodyTimedOut {
 
 impl StdError for BodyTimedOut {}
 
-/// Whether reading the body failed because the client stopped sending it for the `server` config
-/// section's `body_timeout`.
 pub(crate) fn is_timed_out(error: &(dyn StdError + 'static)) -> bool {
     std::iter::successors(Some(error), |&error| error.source()).any(<dyn StdError>::is::<BodyTimedOut>)
 }
 
-/// The `408` for a body that stopped arriving.
 pub(crate) fn body_timed_out() -> Error {
     crate::abort_with(StatusCode::REQUEST_TIMEOUT, "The request body took too long to arrive.")
 }
 
-/// Run a middleware body read with `timeout` in all, so a client trickling its body a byte at a
-/// time can't hold a request before the route's handler timeout starts.
 pub(crate) async fn within_body_timeout<T>(
     timeout: std::time::Duration,
     read: impl Future<Output = Result<T>>,
