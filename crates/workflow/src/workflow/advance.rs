@@ -20,7 +20,7 @@ use super::events::{RunCancelled, RunCompleted, RunFailed};
 use super::registration::__Registration;
 use super::run::{Ending, Run};
 use super::store::{Claim, Lease, Outcome, RunRecord};
-use super::{Manager, RunId};
+use super::{Manager, RunId, Status};
 use crate::context::{Context, Internals};
 use crate::errors::panic;
 use crate::queue::{Attempt, Job, JobOptions, QueueManager, QueueManagerInternals as _};
@@ -149,21 +149,24 @@ async fn advance_claimed(
         Err(error) => return fail(&*store, &record, &lease, Some(registration), error).await,
     };
 
-    let Some(driven) = renewing(&*store, id, &lease, drive(&run, handle)).await else {
+    let Some(driven) = renewing(&*store, &run, &lease, drive(&run, handle)).await else {
         return Ok(Advanced::Lost);
     };
-    let mut ending = run.state().ending.take();
+    let mut driven = match run.state().ending.take() {
+        Some(ending) => Driven::Ended(ending),
+        None => driven,
+    };
     let now = now();
     let attributes = run.attributes();
-    if attributes != record.attributes && !matches!(ending, Some(Ending::Store(_) | Ending::Lost)) {
+    if attributes != record.attributes && !matches!(driven, Driven::Ended(Ending::Store(_) | Ending::Lost)) {
         match store.set_attributes(id, &lease, attributes).await {
             Ok(true) => {}
-            Ok(false) => ending = Some(Ending::Lost),
-            Err(error) => ending = Some(Ending::Store(error)),
+            Ok(false) => driven = Driven::Ended(Ending::Lost),
+            Err(error) => driven = Driven::Ended(Ending::Store(error)),
         }
     }
-    match (ending, driven) {
-        (Some(Ending::Store(error)), _) => {
+    match driven {
+        Driven::Ended(Ending::Store(error)) => {
             // Give up the lease, so the queue's retry of this advance can take the run...
             let _ = store
                 .release(id, &lease, Outcome::Waiting { wake_at: Some(now) }, now)
@@ -171,11 +174,11 @@ async fn advance_claimed(
 
             Err(error)
         }
-        (Some(Ending::Lost), _) => Ok(Advanced::Lost),
-        (Some(Ending::Broken(error)), _) | (None, Driven::Returned(Err(error))) => {
+        Driven::Ended(Ending::Lost) => Ok(Advanced::Lost),
+        Driven::Ended(Ending::Broken(error)) | Driven::Returned(Err(error)) => {
             fail(&*store, &record, &lease, Some(registration), error).await
         }
-        (None, Driven::Returned(Ok(output))) => {
+        Driven::Returned(Ok(output)) => {
             if !store.release(id, &lease, Outcome::Completed { output }, now).await? {
                 return Ok(Advanced::Lost);
             }
@@ -187,7 +190,7 @@ async fn advance_claimed(
 
             Ok(Advanced::Completed)
         }
-        (None, Driven::Suspended(wake_at)) => {
+        Driven::Suspended(wake_at) => {
             if !store.release(id, &lease, Outcome::Waiting { wake_at }, now).await? {
                 return Ok(Advanced::Lost);
             }
@@ -203,7 +206,7 @@ async fn advance_claimed(
                 queue: record.queue,
             })
         }
-        (None, Driven::Outside) => {
+        Driven::Outside => {
             let after = run.passed().map_or_else(
                 || "before its first operation".to_owned(),
                 |passed| format!("after the {passed}"),
@@ -276,7 +279,10 @@ async fn emit<E: Send + Sync + 'static>(event: E) {
 }
 
 /// Run `future`, renewing the run's lease until it finishes or the lease is lost.
-async fn renewing<F: Future>(store: &dyn ErasedStore, id: RunId, lease: &Lease, future: F) -> Option<F::Output> {
+///
+/// When the run was cancelled, the operations that are running finish, and none starts after them.
+/// When another worker claimed the run, it runs them again, so `future` stops at once.
+async fn renewing<F: Future>(store: &dyn ErasedStore, run: &Run, lease: &Lease, future: F) -> Option<F::Output> {
     let mut future = pin!(future);
     let period = LEASE / 3;
     let mut renewals = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -284,9 +290,23 @@ async fn renewing<F: Future>(store: &dyn ErasedStore, id: RunId, lease: &Lease, 
         tokio::select! {
             output = &mut future => return Some(output),
             _ = renewals.tick() => {
-                match store.renew(id, lease, LEASE).await {
+                match store.renew(run.id(), lease, LEASE).await {
                     Ok(true) => {}
-                    Ok(false) => return None,
+                    Ok(false) => {
+                        let cancelled = match store.find(run.id()).await {
+                            Ok(Some(record)) => record.status == Status::Cancelled,
+                            Ok(None) => false,
+                            Err(error) => {
+                                Context::expect("a workflow advance").report(error);
+                                false
+                            }
+                        };
+                        if !cancelled {
+                            return None;
+                        }
+                        run.state().ending.get_or_insert(Ending::Lost);
+                        return Some(future.await);
+                    }
                     Err(error) => Context::expect("a workflow advance").report(error),
                 }
             }
@@ -300,12 +320,14 @@ enum Driven {
     Returned(Result<String>),
     /// Every operation `handle` waits on suspended the run.
     Suspended(Option<Timestamp>),
+    /// The advance ended because a rule failed, the lease was lost, or a store write failed.
+    Ended(Ending),
     /// `handle` waits on something that is neither an operation nor ready.
     Outside,
 }
 
 /// Poll `handle` until it returns, or until it is pending with no operation doing work. It has
-/// then suspended, when an operation suspended the run, or it awaits something outside a step.
+/// then ended, suspended, or awaited something outside a step.
 fn drive<'a>(run: &'a Run, mut handle: BoxFuture<'static, Result<String>>) -> impl Future<Output = Driven> + Send + 'a {
     poll_fn(move |cx| {
         loop {
@@ -318,7 +340,7 @@ fn drive<'a>(run: &'a Run, mut handle: BoxFuture<'static, Result<String>>) -> im
                 return Poll::Ready(Driven::Returned(output));
             }
 
-            let state = run.state();
+            let mut state = run.state();
             if state.is_busy() {
                 return Poll::Pending;
             }
@@ -327,9 +349,12 @@ fn drive<'a>(run: &'a Run, mut handle: BoxFuture<'static, Result<String>>) -> im
                 continue;
             }
 
-            return Poll::Ready(match state.suspension() {
-                Some(wake_at) => Driven::Suspended(wake_at),
-                None => Driven::Outside,
+            return Poll::Ready(if let Some(ending) = state.ending.take() {
+                Driven::Ended(ending)
+            } else if let Some(wake_at) = state.suspension() {
+                Driven::Suspended(wake_at)
+            } else {
+                Driven::Outside
             });
         }
     })

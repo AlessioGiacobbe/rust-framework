@@ -960,6 +960,82 @@ async fn a_cancelled_run_doesnt_advance_again() {
 }
 
 #[derive(Queueable)]
+struct EncodesVideo;
+
+#[workflow]
+impl EncodesVideo {
+    async fn handle(self, run: &Run, records: Inject<Records>) -> laravel::Result<()> {
+        let id = run.id();
+        let encoded = run
+            .step("encode", async {
+                workflow::cancel(id).await?;
+                // Longer than the lease renewal period, so renewing sees the cancel...
+                tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                records.push("encoded");
+                Ok(())
+            })
+            .await;
+        records.push("after encode");
+        if encoded.is_ok() {
+            return Ok(());
+        }
+
+        run.step("publish", async {
+            records.push("published");
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[derive(Queueable)]
+struct EncodesInParallel;
+
+#[workflow]
+impl EncodesInParallel {
+    async fn handle(self, run: &Run, records: Inject<Records>) -> laravel::Result<()> {
+        let id = run.id();
+        task::try_join!(
+            run.step("thumbnail", async {
+                workflow::cancel(id).await?;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                records.push("thumbnail");
+                Ok(())
+            }),
+            run.step("encode", async {
+                tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                records.push("encoded");
+                Ok(())
+            }),
+        )?;
+
+        run.step("publish", async {
+            records.push("published");
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_running_when_its_run_is_cancelled_finishes() {
+    let app = app();
+    let run = app.workflow(EncodesVideo).await;
+
+    assert_eq!(run.info().unwrap().status(), workflow::Status::Cancelled);
+    assert_eq!(records(&app).await, ["encoded"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn parallel_steps_running_when_their_run_is_cancelled_all_finish() {
+    let app = app();
+    let run = app.workflow(EncodesInParallel).await;
+
+    assert_eq!(run.info().unwrap().status(), workflow::Status::Cancelled);
+    assert_eq!(records(&app).await, ["thumbnail", "encoded"]);
+}
+
+#[derive(Queueable)]
 struct PanicsAfterStep;
 
 #[workflow]
@@ -1598,11 +1674,9 @@ mod database {
         }
     }
 
-    #[tokio::test]
-    async fn a_stale_advance_whose_lease_was_taken_over_cannot_overwrite_the_run() {
-        let directory = crate::support::TempDir::new("workflows-fenced");
+    fn fenced_app(directory: &crate::support::TempDir) -> Application {
         let url = format!("sqlite://{}?mode=rwc", directory.join("workflows.sqlite").display());
-        let app = Application::configure()
+        Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
             .with_env("WORKFLOW_STORE", "database")
             .with_config(move |config, _| {
@@ -1617,7 +1691,13 @@ mod database {
             .with_services(|services| {
                 services.instance(TakeoverGate::default());
             })
-            .create();
+            .create()
+    }
+
+    #[tokio::test]
+    async fn a_stale_advance_whose_lease_was_taken_over_cannot_overwrite_the_run() {
+        let directory = crate::support::TempDir::new("workflows-fenced");
+        let app = fenced_app(&directory);
         let gate = app.resolve::<TakeoverGate>().await;
 
         let id = app
@@ -1894,6 +1974,70 @@ mod database {
         let url = format!("sqlite://{}?mode=rwc", directory.join("workflows.sqlite").display());
 
         early_wake_up_reschedules_instead_of_hanging(queued_application(url).await).await;
+    }
+
+    #[tokio::test]
+    async fn a_stale_advance_whose_lease_was_taken_over_stops_at_renewal() {
+        let directory = crate::support::TempDir::new("workflows-fenced-renewal");
+        let app = fenced_app(&directory);
+        let gate = app.resolve::<TakeoverGate>().await;
+
+        let id = app
+            .scope(async || {
+                migrate_queue(&db::default_connection()?).await?;
+
+                FencedRun.start().await
+            })
+            .await
+            .unwrap();
+
+        let first_worker = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.command("queue:work --max-jobs=1 --stop-when-empty")
+                    .await
+                    .assert_successful();
+            })
+        };
+        gate.first_entered.notified().await;
+
+        app.scope(async || {
+            let expired = laravel::time::Timestamp::from_second(1_000_000_000).unwrap();
+            db::table("workflow_runs")
+                .filter(db::col("id").eq(id.to_string()))
+                .update(db::values! { leased_until: expired })
+                .await
+        })
+        .await
+        .unwrap();
+        app.command("workflow:recover").await.assert_successful();
+
+        let second_worker = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.command("queue:work --max-jobs=1 --stop-when-empty")
+                    .await
+                    .assert_successful();
+            })
+        };
+        gate.second_entered.notified().await;
+
+        // Jump past the 20s renewal period, then resume real time so SQLite queries don't time out...
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(21)).await;
+        tokio::time::resume();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), first_worker)
+            .await
+            .expect("the stale worker should stop at its renewal tick")
+            .unwrap();
+
+        gate.second_continue.notify_one();
+        second_worker.await.unwrap();
+
+        let finished = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
+        assert_eq!(finished.status(), workflow::Status::Completed);
+        assert_eq!(finished.output::<String>().unwrap().as_deref(), Some("current"));
     }
 
     #[tokio::test]
