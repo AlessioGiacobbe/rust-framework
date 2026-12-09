@@ -152,18 +152,18 @@ pub(super) async fn serve(
 /// The timer runs only while a read waits for the client, so a handler that reads the body late,
 /// or slowly, doesn't fail because of its own pace.
 struct TimedBody {
-    body: Incoming,
+    body: Option<Incoming>,
     timeout: Duration,
-    sleep: Pin<Box<Sleep>>,
+    sleep: Option<Pin<Box<Sleep>>>,
     waiting: bool,
 }
 
 impl TimedBody {
-    fn new(body: Incoming, timeout: Duration) -> Self {
+    const fn new(body: Incoming, timeout: Duration) -> Self {
         Self {
-            body,
+            body: Some(body),
             timeout,
-            sleep: Box::pin(tokio::time::sleep(timeout)),
+            sleep: None,
             waiting: false,
         }
     }
@@ -175,26 +175,43 @@ impl hyper::body::Body for TimedBody {
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = &mut *self;
-        if !this.waiting {
-            this.sleep.as_mut().reset(Instant::now() + this.timeout);
-            this.waiting = true;
-        }
-        if let Poll::Ready(frame) = Pin::new(&mut this.body).poll_frame(cx) {
+        let Some(body) = &mut this.body else {
+            return Poll::Ready(None);
+        };
+
+        if let Poll::Ready(frame) = Pin::new(body).poll_frame(cx) {
             this.waiting = false;
+            if frame.is_none() {
+                this.body = None;
+                this.sleep = None;
+            }
             return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
         }
 
-        ready!(this.sleep.as_mut().poll(cx));
+        if !this.waiting {
+            let deadline = Instant::now() + this.timeout;
+            match &mut this.sleep {
+                Some(sleep) => sleep.as_mut().reset(deadline),
+                None => this.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+            this.waiting = true;
+        }
+
+        ready!(this.sleep.as_mut().expect("sleep armed above").as_mut().poll(cx));
+        this.body = None;
+        this.sleep = None;
         this.waiting = false;
         Poll::Ready(Some(Err(BodyTimedOut.into())))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.body.as_ref().is_none_or(hyper::body::Body::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        self.body
+            .as_ref()
+            .map_or_else(SizeHint::default, hyper::body::Body::size_hint)
     }
 }
 

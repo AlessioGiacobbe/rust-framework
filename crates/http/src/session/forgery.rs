@@ -7,7 +7,7 @@ use super::{Session, session_cookie};
 use crate::cookie::{decrypt_value, to_header};
 use crate::error::{Result, abort_with};
 use crate::http::input::InputValue;
-use crate::http::request::BodyKind;
+use crate::http::request::{BodyKind, within_body_timeout};
 use crate::http::{Middleware, Next};
 use crate::http::{Request, Response};
 
@@ -110,7 +110,8 @@ impl PreventRequestForgery {
     }
 
     async fn tokens_match(request: &mut Request, session: &Session) -> Result<bool> {
-        let token = Self::token(request).await?;
+        let timeout = *request.shared_config().server.body_timeout;
+        let token = within_body_timeout(timeout, Self::token(request)).await?;
 
         Ok(token.is_some_and(|token| bool::from(token.as_bytes().ct_eq(session.token().as_bytes()))))
     }
@@ -120,7 +121,7 @@ impl PreventRequestForgery {
         let is_unread_multipart = request.has_unread_multipart();
 
         let field = if is_unread_multipart {
-            request.peek_field("_token").await
+            request.peek_field("_token").await?
         } else {
             if may_read_body && request.body_kind() != BodyKind::Other {
                 request.load_input().await?;

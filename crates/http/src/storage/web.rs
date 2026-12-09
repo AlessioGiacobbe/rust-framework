@@ -451,7 +451,10 @@ fn upload_error(error: crate::Error) -> crate::Error {
     {
         return crate::abort(413);
     }
-    if error.chain().any(crate::http::request::is_timed_out) {
+    if error
+        .chain()
+        .any(<dyn std::error::Error>::is::<crate::http::request::BodyTimedOut>)
+    {
         return crate::http::request::body_timed_out();
     }
     error

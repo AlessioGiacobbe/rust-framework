@@ -314,15 +314,18 @@ impl Request {
 
     /// A text field of an unread multipart body, read without consuming the body, so no files are
     /// written. Returns `None` when the body isn't an unread multipart body or has no such field.
-    pub(crate) async fn peek_field(&mut self, name: &str) -> Option<String> {
+    ///
+    /// Fails with `408 Request Timeout` when the body stops arriving for the `server` config
+    /// section's `body_timeout`.
+    pub(crate) async fn peek_field(&mut self, name: &str) -> Result<Option<String>> {
         if !self.has_unread_multipart() {
-            return None;
+            return Ok(None);
         }
         let content_type = self.header(header::CONTENT_TYPE).unwrap_or_default().to_owned();
         let body = std::mem::take(self.body.get_mut());
-        let (value, body) = upload::peek_field(body, &content_type, name).await;
+        let (value, body) = upload::peek_field(body, &content_type, name).await?;
         self.body = SyncWrapper::new(body);
-        value
+        Ok(value)
     }
 
     pub(crate) fn max_body(&self) -> Option<usize> {
@@ -908,6 +911,21 @@ pub(crate) fn body_timed_out() -> Error {
     crate::abort_with(StatusCode::REQUEST_TIMEOUT, "The request body took too long to arrive.")
 }
 
+/// Run a middleware body read with `timeout` in all, so a client trickling its body a byte at a
+/// time can't hold a request before the route's handler timeout starts.
+pub(crate) async fn within_body_timeout<T>(
+    timeout: std::time::Duration,
+    read: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    if timeout.is_zero() {
+        return read.await;
+    }
+
+    tokio::time::timeout(timeout, read)
+        .await
+        .unwrap_or_else(|_| Err(body_timed_out()))
+}
+
 fn is_param(key: &str, name: &str) -> bool {
     key == name || key.strip_prefix(name).is_some_and(|rest| rest.starts_with('['))
 }
@@ -1166,7 +1184,7 @@ mod tests {
         let most_held = Arc::new(AtomicUsize::new(0));
         let mut request = sent_a_byte_per_read(content_type, body, &most_held);
 
-        request.peek_field("_method").await;
+        request.peek_field("_method").await.unwrap();
         request.load_input().await.unwrap();
 
         assert_eq!(

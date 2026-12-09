@@ -1525,6 +1525,127 @@ mod tests {
             stop.send(()).unwrap();
             stopped(server).await.unwrap();
         }
+
+        #[tokio::test]
+        async fn a_stalled_multipart_post_fails_with_408_before_routing() {
+            let (address, stop, server) = serving(app(Duration::from_millis(200))).await;
+
+            for path in ["/ignore", "/nonexistent"] {
+                let request = format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 1000\r\n\r\n"
+                );
+                let mut stream = connect(address, request.as_bytes()).await;
+                let response = until_closed(&mut stream, Duration::from_secs(5)).await;
+
+                assert!(response.starts_with("HTTP/1.1 408"), "POST {path}: {response}");
+            }
+
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        fn web_app(timeout: Duration) -> Application {
+            Application::configure()
+                .replace_env(crate::config::Env::from_iter([("APP_KEY", "")]))
+                .with_config(move |config, _| {
+                    config.app.key = Some(crate::crypt::Encrypter::generate_key(crate::crypt::Cipher::Aes256Cbc));
+                    config.session.driver = crate::config::session::Driver::Memory;
+                    config.server.body_timeout = timeout.into();
+                })
+                .with_routing(|routing, _| {
+                    routing.web(|route| {
+                        route.post("/submit", || async { "ok" });
+                        route
+                            .put("/upload", || async { "ok" })
+                            .middleware(crate::http::middleware::LimitUploads::none());
+                    });
+                })
+                .create()
+        }
+
+        #[tokio::test]
+        async fn csrf_peeking_a_stalled_multipart_body_fails_with_408() {
+            let (address, stop, server) = serving(web_app(Duration::from_millis(200))).await;
+
+            let mut stream = connect(
+                address,
+                b"PUT /upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 1000\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n",
+            )
+            .await;
+            let response = until_closed(&mut stream, Duration::from_secs(5)).await;
+
+            assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn csrf_waits_for_a_trickled_body_only_so_long_in_all() {
+            let (address, stop, server) = serving(web_app(Duration::from_millis(300))).await;
+
+            let stream = connect(
+                address,
+                b"POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n",
+            )
+            .await;
+            let (mut reader, mut writer) = stream.into_split();
+            let trickle = tokio::spawn(async move {
+                for _ in 0..1000 {
+                    if writer.write_all(b" ").await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            let mut buffer = [0; 12];
+            tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut buffer))
+                .await
+                .expect("the server answers a trickling body")
+                .unwrap();
+
+            assert_eq!(&buffer, b"HTTP/1.1 408");
+            trickle.abort();
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_stalled_signed_upload_fails_with_408_and_stores_nothing() {
+            let root = tempfile::tempdir().unwrap();
+            let root_path = root.path().to_owned();
+            let app = Application::configure()
+                .replace_env(crate::config::Env::from_iter([("APP_KEY", "")]))
+                .with_config(move |config, _| {
+                    config.app.key = Some(crate::crypt::Encrypter::generate_key(crate::crypt::Cipher::Aes256Cbc));
+                    config.app.url = "http://localhost".into();
+                    config.server.body_timeout = Duration::from_millis(200).into();
+                    config.filesystems.add_disk(
+                        "local",
+                        crate::config::filesystems::LocalDisk::new(root_path.to_str().unwrap()).mount("/media/private"),
+                    );
+                })
+                .create();
+            let upload = app
+                .scope(async || {
+                    crate::storage::disk("local")
+                        .unwrap()
+                        .temporary_upload_url("stalled.txt", Duration::from_secs(60))
+                        .await
+                        .unwrap()
+                })
+                .await;
+            let path = upload.url.strip_prefix("http://localhost").unwrap().to_owned();
+            let (address, stop, server) = serving(app).await;
+
+            let request = format!("PUT {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nabc");
+            let mut stream = connect(address, request.as_bytes()).await;
+            let response = until_closed(&mut stream, Duration::from_secs(5)).await;
+
+            assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+            assert!(!root.path().join("stalled.txt").exists());
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
     }
 
     #[tokio::test]

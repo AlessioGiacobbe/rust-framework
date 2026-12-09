@@ -38,9 +38,10 @@ pub struct Server {
     #[env("SERVER_IDLE_TIMEOUT", seconds, default = 75)]
     pub idle_timeout: ExactDuration,
     /// How long a request's body may go without sending more bytes before reading it fails with
-    /// a `408` response, or `0` to wait forever, read from `SERVER_BODY_TIMEOUT`. Global
-    /// middleware that reads the body before routing, such as `SpoofMethods`, gets this long in
-    /// all, so a client sending its body a byte at a time can't hold the request there.
+    /// a `408` response, or `0` to wait forever, read from `SERVER_BODY_TIMEOUT`. Middleware that
+    /// reads the body before the handler runs, such as `SpoofMethods` and `PreventRequestForgery`,
+    /// gets this long in all, so a client sending its body a byte at a time can't hold the request
+    /// there.
     #[env("SERVER_BODY_TIMEOUT", seconds, default = 60)]
     pub body_timeout: ExactDuration,
     /// How many files one request may upload. The body limit caps the total size of the files
