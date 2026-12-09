@@ -340,8 +340,10 @@ impl Request {
     /// ten times the `LimitBody`, when a multipart form is larger than its
     /// [`LimitUploads`](crate::http::middleware::LimitUploads) (16 MB by default), when a
     /// multipart form's text fields together are larger than the `LimitBody`, or when a form has
-    /// more fields or files than the `server` config section allows. It fails with `400 Bad
-    /// Request` when the body can't be read or isn't valid for its content type.
+    /// more fields or files than the `server` config section allows. It fails with `408 Request
+    /// Timeout` when the client stops sending the body for the `server` config section's
+    /// `body_timeout`, and with `400 Bad Request` when the body can't be read or isn't valid for
+    /// its content type.
     pub async fn load_input(&mut self) -> Result<()> {
         let limit = self.max_body().unwrap_or(usize::MAX);
 
@@ -380,6 +382,8 @@ impl Request {
         let bytes = read_body(body, limit).await.map_err(|error| {
             if is_over_limit(&error) {
                 limits::too_large(kind, limit)
+            } else if is_timed_out(&error) {
+                body_timed_out()
             } else {
                 Error::new(StatusCode::BAD_REQUEST, error)
             }
@@ -878,6 +882,30 @@ async fn read_body(body: Body, limit: usize) -> std::result::Result<Bytes, axum:
 
 pub(crate) fn is_over_limit(error: &(dyn StdError + 'static)) -> bool {
     std::iter::successors(Some(error), |&error| error.source()).any(<dyn StdError>::is::<LengthLimitError>)
+}
+
+/// The error reading a request's body fails with when the client stops sending it for the
+/// `server` config section's `body_timeout`.
+#[derive(Debug)]
+pub struct BodyTimedOut;
+
+impl fmt::Display for BodyTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the request body stopped arriving")
+    }
+}
+
+impl StdError for BodyTimedOut {}
+
+/// Whether reading the body failed because the client stopped sending it for the `server` config
+/// section's `body_timeout`.
+pub(crate) fn is_timed_out(error: &(dyn StdError + 'static)) -> bool {
+    std::iter::successors(Some(error), |&error| error.source()).any(<dyn StdError>::is::<BodyTimedOut>)
+}
+
+/// The `408` for a body that stopped arriving.
+pub(crate) fn body_timed_out() -> Error {
+    crate::abort_with(StatusCode::REQUEST_TIMEOUT, "The request body took too long to arrive.")
 }
 
 fn is_param(key: &str, name: &str) -> bool {

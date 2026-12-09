@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::input;
 use super::middleware::limits;
-use super::request::{BodyKind, is_over_limit};
+use super::request::{BodyKind, body_timed_out, is_over_limit, is_timed_out};
 use crate::error::{Error, Result};
 use crate::http::client::Attachment;
 
@@ -379,9 +379,12 @@ async fn next_chunk(field: &mut multer::Field<'_>, limit: usize) -> Result<Optio
 
 fn multipart_error(error: &multer::Error, limit: usize) -> Error {
     let too_large = matches!(error, multer::Error::StreamReadFailed(source) if is_over_limit(&***source));
+    let timed_out = matches!(error, multer::Error::StreamReadFailed(source) if is_timed_out(&***source));
 
     if too_large {
         limits::too_large(BodyKind::Multipart, limit)
+    } else if timed_out {
+        body_timed_out()
     } else {
         crate::abort_with(StatusCode::BAD_REQUEST, format!("Invalid multipart body: {error}"))
     }

@@ -2,8 +2,9 @@
 
 use http::Method;
 
+use crate::config::config_of;
 use crate::error::Result;
-use crate::http::request::BodyKind;
+use crate::http::request::{BodyKind, body_timed_out};
 use crate::http::{Middleware, Next};
 use crate::http::{Request, Response, header};
 
@@ -33,13 +34,26 @@ pub struct SpoofMethods;
 impl Middleware for SpoofMethods {
     async fn handle(&self, mut request: Request, next: Next) -> Result<Response> {
         if request.method() == Method::POST
-            && let Some(method) = spoofed(&mut request).await?
+            && let Some(method) = spoofed_in_time(&mut request).await?
         {
             *request.method_mut() = method;
         }
 
         Ok(next.run(request).await)
     }
+}
+
+/// Reading the body here happens before routing, so it gets the `server` config section's
+/// `body_timeout` in all, and a client sending its body a byte at a time can't stretch it out.
+async fn spoofed_in_time(request: &mut Request) -> Result<Option<Method>> {
+    let timeout = *config_of(&request.parts().extensions).server.body_timeout;
+    if timeout.is_zero() {
+        return spoofed(request).await;
+    }
+
+    tokio::time::timeout(timeout, spoofed(request))
+        .await
+        .unwrap_or_else(|_| Err(body_timed_out()))
 }
 
 async fn spoofed(request: &mut Request) -> Result<Option<Method>> {

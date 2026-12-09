@@ -2,21 +2,24 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::serve::Listener;
 use futures_util::FutureExt as _;
 use hyper::Request;
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Bytes, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::{Instant, Sleep};
 use tower::{Service as _, ServiceExt};
+
+use crate::http::request::BodyTimedOut;
 
 /// A listener that accepts a connection only while fewer than its limit are open.
 ///
@@ -69,23 +72,26 @@ impl Listener for LimitedListener {
 /// finish their requests.
 ///
 /// A connection that sends no request head within `idle`, or that sits idle between requests for
-/// that long, is closed. Pass `None` to wait forever.
+/// that long, is closed. Reading a request's body fails when the client sends none of it for
+/// `body_timeout`. Pass `None` to wait forever.
 pub(super) async fn serve(
     mut listener: LimitedListener,
     router: axum::Router,
     idle: Option<Duration>,
+    body_timeout: Option<Duration>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let mut make = router.into_make_service_with_connect_info::<SocketAddr>();
     // Only HTTP/1: hyper-util's auto builder reads a connection's first bytes with no time limit...
     let mut builder = http1::Builder::new();
+    // A huge value would overflow the deadline arithmetic and panic every connection...
+    const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
     if let Some(idle) = idle {
-        // A huge value would overflow hyper's deadline arithmetic and panic every connection...
-        const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
         builder.timer(TokioTimer::new()).header_read_timeout(idle.min(LONGEST));
     } else {
         builder.header_read_timeout(None);
     }
+    let body_timeout = body_timeout.map(|timeout| timeout.min(LONGEST));
 
     let (signal_tx, signal_rx) = watch::channel(());
     tokio::spawn(async move {
@@ -107,7 +113,13 @@ pub(super) async fn serve(
             .call(address)
             .await
             .unwrap_or_else(|never| match never {})
-            .map_request(|request: Request<Incoming>| request.map(Body::new));
+            .map_request(move |request: Request<Incoming>| {
+                request.map(|body| match body_timeout {
+                    // A request without a body, such as most `GET`s, has nothing to wait for...
+                    Some(timeout) if !body.is_end_stream() => Body::new(TimedBody::new(body, timeout)),
+                    _ => Body::new(body),
+                })
+            });
         let service = TowerToHyperService::new(service);
         let builder = builder.clone();
         let signal_tx = signal_tx.clone();
@@ -132,6 +144,58 @@ pub(super) async fn serve(
     drop(listener);
     close_tx.closed().await;
     Ok(())
+}
+
+/// A request body whose reads fail with a [`BodyTimedOut`] error when the client sends nothing for
+/// `timeout`, so a client that stops sending its body can't hold the connection.
+///
+/// The timer runs only while a read waits for the client, so a handler that reads the body late,
+/// or slowly, doesn't fail because of its own pace.
+struct TimedBody {
+    body: Incoming,
+    timeout: Duration,
+    sleep: Pin<Box<Sleep>>,
+    waiting: bool,
+}
+
+impl TimedBody {
+    fn new(body: Incoming, timeout: Duration) -> Self {
+        Self {
+            body,
+            timeout,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+            waiting: false,
+        }
+    }
+}
+
+impl hyper::body::Body for TimedBody {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = &mut *self;
+        if !this.waiting {
+            this.sleep.as_mut().reset(Instant::now() + this.timeout);
+            this.waiting = true;
+        }
+        if let Poll::Ready(frame) = Pin::new(&mut this.body).poll_frame(cx) {
+            this.waiting = false;
+            return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
+        }
+
+        ready!(this.sleep.as_mut().poll(cx));
+        this.waiting = false;
+        Poll::Ready(Some(Err(BodyTimedOut.into())))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 /// An accepted connection, which frees its place under the limit when hyper drops it, including
