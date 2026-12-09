@@ -41,7 +41,7 @@
 <a name="introduction"></a>
 ## Introduction
 
-The `laravel::ai` module gives your application a unified interface for text generation, structured output, tool calling, streaming, and multi-step agents across AI providers like OpenAI, Anthropic, and Google Gemini. For example, a customer support application can define an agent with instructions and tools, prompt it from a route handler, and return its streamed reply directly to the browser:
+The `laravel::ai` module gives your application a unified interface for text generation, structured output, tool calling, streaming, and multi-step agents across AI providers like OpenAI, Anthropic, and Google Gemini. For example, a customer support application can define an agent with instructions and tools, then prompt it anywhere in your application:
 
 ```rust
 use laravel::ai;
@@ -60,19 +60,21 @@ async fn lookup_order(order_id: u64) -> laravel::Result<String> {
 }
 ```
 
-In a handler, call `prompt` and return the `Response<T>` directly, or call `stream` to return server-sent events:
+Prompt the agent and inspect the returned `Response<T>` for its output, token usage, and step history:
 
 ```rust
-use laravel::ai::{self, Agent};
+use laravel::ai::Agent;
 
 use crate::ai::agents::SupportAgent;
 
-pub async fn ask() -> laravel::Result<ai::Response<String>> {
-    SupportAgent
-        .prompt("Where is order #42?")
-        .await
-}
+let response = SupportAgent.prompt("Where is order #42?").await?;
+
+// response.output               -> "Order #42 is out for delivery."
+// response.usage.total_tokens() -> total tokens used across all steps
+// response.steps.len()          -> number of model steps taken
 ```
+
+You can also return a `Response<T>` directly from a route handler, or call `.stream()` to stream server-sent events to the browser.
 
 When the model calls `lookup_order`, Laravel validates the arguments, runs the function, feeds the tool's output back to the model, and continues until the model finishes answering. You may keep your agents under `src/ai/agents/` and their shared tools under `src/ai/tools/`, or colocate a tool next to the agent that uses it.
 
@@ -220,7 +222,9 @@ pub async fn summarize(api_key: &str, text: &str) -> laravel::Result<String> {
 }
 ```
 
-Every built-in provider struct offers a `with_api_key` constructor (`Anthropic::with_api_key`, `OpenAi::with_api_key`, `Gemini::with_api_key`, and `LaravelCloud::with_api_key`) along with chainable setters such as `base_url` and `default_model`. For an OpenAI-compatible endpoint, pass `OpenAiCompatible::new("https://api.groq.com/openai/v1").api_key(key)` directly. Laravel constructs these providers for that single run and never caches them in the application registry, so one tenant's credentials cannot leak to another request.
+Every built-in provider struct offers a `with_api_key` constructor (`Anthropic::with_api_key`, `OpenAi::with_api_key`, `Gemini::with_api_key`, and `LaravelCloud::with_api_key`) along with chainable setters such as `base_url` and `default_model`. For an OpenAI-compatible endpoint, pass `OpenAiCompatible::new("https://api.groq.com/openai/v1").api_key(key)` directly.
+
+Laravel constructs these providers for that single run and never caches them in the application registry, so one tenant's credentials cannot leak to another request.
 
 To fail over across different runtime or configured providers without matching array types, chain `fallback` after `provider`:
 
@@ -258,7 +262,8 @@ impl Agent for WorkspaceAssistant {
     }
 
     fn options(&self) -> AgentOptions {
-        AgentOptions::default().provider(Anthropic::with_api_key(&self.api_key))
+        AgentOptions::default()
+            .provider(Anthropic::with_api_key(&self.api_key))
     }
 }
 ```
@@ -279,11 +284,22 @@ struct InternalGateway {
 }
 
 impl TextProvider for InternalGateway {
-    async fn stream_step(&self, request: &StepRequest) -> laravel::Result<StepStream> {
-        // Call your gateway and yield StepEvent items ending with StepEvent::Finish...
-        let response = StepResponse::text("Hello from gateway", "gateway", &request.model);
+    async fn stream_step(
+        &self,
+        request: &StepRequest,
+    ) -> laravel::Result<StepStream> {
+        // Call your gateway and yield StepEvent items ending with Finish...
+        let response = StepResponse::text(
+            "Hello from gateway",
+            "gateway",
+            &request.model,
+        );
 
-        Ok(Box::pin(futures_util::stream::iter([Ok(StepEvent::Finish(response))])))
+        let stream = futures_util::stream::iter([
+            Ok(StepEvent::Finish(response)),
+        ]);
+
+        Ok(Box::pin(stream))
     }
 }
 ```
@@ -296,7 +312,8 @@ Register the driver with `extend` and point a named provider in `Ai` at it:
 
     ai.add_provider(
         "gateway",
-        ProviderConfig::custom("internal-gateway").default_model("internal-v1"),
+        ProviderConfig::custom("internal-gateway")
+            .default_model("internal-v1"),
     );
 
     config.set(ai);
