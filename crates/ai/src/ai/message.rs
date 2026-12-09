@@ -260,6 +260,19 @@ pub enum AttachmentSource {
         /// Publicly fetchable URL.
         url: String,
     },
+    /// Local file path resolved relative to the application's base path when the prompt runs.
+    Path {
+        /// Relative or absolute file path.
+        path: std::path::PathBuf,
+    },
+    /// File on a Laravel storage disk, read when the prompt runs.
+    Storage {
+        /// Optional named disk (`None` uses the default storage disk).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<String>,
+        /// Path within the disk.
+        path: String,
+    },
 }
 
 impl Attachment {
@@ -285,50 +298,70 @@ impl Attachment {
         }
     }
 
-    /// Attach a file from disk, guessing its MIME type from its extension.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the file can't be read.
-    pub async fn from_path(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|error| Error::msg(format!("failed to read attachment `{}`: {error}", path.display())))?;
-        let media_type = mime_guess::from_path(path)
+    /// Attach a file from disk relative to the application's base path, guessing its MIME type
+    /// from its extension. The file is read when the prompt runs.
+    #[must_use]
+    pub fn from_path(path: impl Into<std::path::PathBuf>) -> Self {
+        let path = path.into();
+        let media_type = mime_guess::from_path(&path)
             .first_or_octet_stream()
             .essence_str()
             .to_owned();
         let filename = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
-        Ok(Self {
+        Self {
             media_type,
             filename,
-            source: AttachmentSource::Base64 {
-                data: base64::engine::general_purpose::STANDARD.encode(bytes),
-            },
-        })
+            source: AttachmentSource::Path { path },
+        }
     }
 
-    /// Attach a file from Laravel's default storage disk.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the file doesn't exist or can't be read from storage.
-    pub async fn from_storage(path: impl AsRef<str>) -> Result<Self> {
-        let path = path.as_ref();
-        let bytes = crate::storage::get(path).await?;
-        let media_type = mime_guess::from_path(path)
+    /// Attach a file from Laravel's default storage disk. The file is read when the prompt runs.
+    #[must_use]
+    pub fn from_storage(path: impl Into<String>) -> Self {
+        Self::storage_attachment(None, path.into())
+    }
+
+    /// Attach a file from a named storage disk. The file is read when the prompt runs.
+    #[must_use]
+    pub fn from_storage_disk(disk: impl Into<String>, path: impl Into<String>) -> Self {
+        Self::storage_attachment(Some(disk.into()), path.into())
+    }
+
+    fn storage_attachment(disk: Option<String>, path: String) -> Self {
+        let media_type = mime_guess::from_path(&path)
             .first_or_octet_stream()
             .essence_str()
             .to_owned();
-        let filename = Path::new(path).file_name().and_then(|n| n.to_str()).map(str::to_owned);
-        Ok(Self {
+        let filename = Path::new(&path).file_name().and_then(|n| n.to_str()).map(str::to_owned);
+        Self {
             media_type,
             filename,
-            source: AttachmentSource::Base64 {
-                data: base64::engine::general_purpose::STANDARD.encode(bytes),
-            },
-        })
+            source: AttachmentSource::Storage { disk, path },
+        }
+    }
+
+    /// Resolve a lazy `Path` or `Storage` attachment into base64 bytes before sending it to a
+    /// provider.
+    pub(crate) async fn resolve(&mut self) -> Result<()> {
+        let bytes = match &self.source {
+            AttachmentSource::Base64 { .. } | AttachmentSource::Url { .. } => return Ok(()),
+            AttachmentSource::Path { path } => {
+                let resolved = crate::config().app.base_path.join(path);
+                tokio::fs::read(&resolved).await.map_err(|error| {
+                    Error::msg(format!("failed to read attachment `{}`: {error}", resolved.display()))
+                })?
+            }
+            AttachmentSource::Storage { disk: None, path } => crate::storage::get(path).await?.to_vec(),
+            AttachmentSource::Storage { disk: Some(disk), path } => {
+                crate::storage::disk(disk)?.get(path).await?.to_vec()
+            }
+        };
+
+        self.source = AttachmentSource::Base64 {
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+
+        Ok(())
     }
 
     /// Attach a file uploaded in an HTTP request.
@@ -358,10 +391,17 @@ impl Attachment {
         })
     }
 
-    /// Set a display filename for this attachment.
+    /// Set the display filename for this attachment.
     #[must_use]
-    pub fn with_filename(mut self, filename: impl Into<String>) -> Self {
+    pub fn name(mut self, filename: impl Into<String>) -> Self {
         self.filename = Some(filename.into());
+        self
+    }
+
+    /// Override the MIME type for this attachment.
+    #[must_use]
+    pub fn content_type(mut self, media_type: impl Into<String>) -> Self {
+        self.media_type = media_type.into();
         self
     }
 

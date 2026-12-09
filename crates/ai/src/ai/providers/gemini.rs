@@ -816,6 +816,9 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
                                     "mime_type": attachment.media_type,
                                     "uri": url,
                                 }),
+                                AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } => {
+                                    unreachable!("attachments are resolved before provider dispatch")
+                                }
                             };
                             content.push(block);
                         }

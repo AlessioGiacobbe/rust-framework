@@ -3356,3 +3356,68 @@ async fn laravel_cloud_gauntlet_live() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn attachment_helpers_resolve_base_path_storage_disk_and_overrides() {
+    struct CaptureAttachments(Arc<std::sync::Mutex<Vec<ai::Attachment>>>);
+
+    impl TextProvider for CaptureAttachments {
+        async fn stream_step(&self, request: &StepRequest) -> Result<StepStream> {
+            let captured: Vec<ai::Attachment> = request
+                .messages
+                .iter()
+                .flat_map(|message| message.attachments().cloned())
+                .collect();
+            *self.0.lock().unwrap() = captured;
+
+            let response = StepResponse::text("ok", &request.provider, &request.model);
+            Ok(Box::pin(futures_util::stream::iter([Ok(StepEvent::Finish(response))])))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let resources = dir.path().join("resources");
+    std::fs::create_dir_all(&resources).expect("create resources");
+    std::fs::write(resources.join("terms.txt"), b"hello terms").expect("write terms");
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let provider = CaptureAttachments(Arc::clone(&captured));
+
+    let app = Application::configure()
+        .for_testing(dir.path())
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .create();
+
+    app.scope(async || {
+        laravel::storage::disk("local")
+            .expect("local disk")
+            .put("invoices/42.pdf", b"%PDF-1.4")
+            .await
+            .expect("put invoice");
+
+        let from_path = ai::Attachment::from_path("resources/terms.txt");
+        let from_disk = ai::Attachment::from_storage_disk("local", "invoices/42.pdf")
+            .name("Invoice-42.pdf")
+            .content_type("application/octet-stream");
+
+        ai::prompt("Inspect these files.")
+            .provider(ai::custom_provider(provider))
+            .attach(from_path)
+            .attach(from_disk)
+            .await
+            .expect("prompt with attachments");
+
+        let seen = captured.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].filename.as_deref(), Some("terms.txt"));
+        assert_eq!(seen[0].media_type, "text/plain");
+        assert!(matches!(seen[0].source, ai::AttachmentSource::Base64 { .. }));
+
+        assert_eq!(seen[1].filename.as_deref(), Some("Invoice-42.pdf"));
+        assert_eq!(seen[1].media_type, "application/octet-stream");
+        assert!(matches!(seen[1].source, ai::AttachmentSource::Base64 { .. }));
+    })
+    .await;
+}

@@ -13,6 +13,7 @@
 - [Prompts and agents](#prompts-and-agents)
     - [One-off prompts](#one-off-prompts)
     - [Defining agents](#defining-agents)
+    - [Invoking agents](#invoking-agents)
     - [Attachments](#attachments)
     - [Prompt caching](#prompt-caching)
 - [Structured output](#structured-output)
@@ -182,7 +183,11 @@ use laravel::config::ai::{Ai, OpenAiCompatible, ProviderConfig};
             .default_model("llama-3.3-70b-versatile"),
     );
 
-    ai.add_provider("resilient", ProviderConfig::failover(["anthropic", "openai", "groq"]));
+    ai.add_provider(
+        "resilient",
+        ProviderConfig::failover(["anthropic", "openai", "groq"]),
+    );
+
     ai.default = "resilient".into();
 
     config.set(ai);
@@ -277,10 +282,17 @@ To integrate an internal gateway or another model vendor, implement `TextProvide
 
 ```rust
 use laravel::ai::{StepEvent, StepRequest, StepResponse, StepStream, TextProvider};
-use laravel::config::ai::{Ai, ProviderConfig};
+use laravel::http::client;
+use serde::Deserialize;
+use serde_json::json;
 
 struct InternalGateway {
     endpoint: String,
+}
+
+#[derive(Deserialize)]
+struct GatewayReply {
+    text: String,
 }
 
 impl TextProvider for InternalGateway {
@@ -288,14 +300,25 @@ impl TextProvider for InternalGateway {
         &self,
         request: &StepRequest,
     ) -> laravel::Result<StepStream> {
-        // Call your gateway and yield StepEvent items ending with Finish...
+        let reply: GatewayReply = client::post(&self.endpoint)
+            .json(json!({
+                "model": request.model,
+                "messages": request.messages,
+            }))
+            .await?
+            .json()?;
+
         let response = StepResponse::text(
-            "Hello from gateway",
-            "gateway",
+            &reply.text,
+            &request.provider,
             &request.model,
         );
 
         let stream = futures_util::stream::iter([
+            Ok(StepEvent::TextDelta {
+                id: "0".into(),
+                delta: reply.text,
+            }),
             Ok(StepEvent::Finish(response)),
         ]);
 
@@ -304,30 +327,38 @@ impl TextProvider for InternalGateway {
 }
 ```
 
-Register the driver with `extend` and point a named provider in `Ai` at it:
+`stream_step` returns a stream of `StepEvent` items (such as `StepEvent::TextDelta` for incremental text chunks) ending with `StepEvent::Finish(StepResponse)` containing the completed step's text, provider name, and model ID. You only need to implement `stream_step`; `TextProvider::generate_step` collects the stream automatically, though you may override it when your provider has a faster non-streaming endpoint.
+
+Register the driver with `extend` in `src/app.rs` and point a named provider in `Ai` at it:
 
 ```rust
-.with_config(|config, env| {
-    let mut ai = Ai::from_env(env);
+// src/app.rs
+use laravel::config::ai::{Ai, ProviderConfig};
 
-    ai.add_provider(
-        "gateway",
-        ProviderConfig::custom("internal-gateway")
-            .default_model("internal-v1"),
-    );
+Application::configure()
+    .with_config(|config, env| {
+        let mut ai = Ai::from_env(env);
 
-    config.set(ai);
-})
-.with_services(|app| {
-    app.ai().extend("internal-gateway", |_container, _definition| async {
-        Ok(InternalGateway {
-            endpoint: "https://llm.internal".into(),
-        })
-    });
-})
+        ai.add_provider(
+            "gateway",
+            ProviderConfig::custom("internal-gateway")
+                .default_model("internal-v1"),
+        );
+
+        config.set(ai);
+    })
+    .with_services(|app| {
+        app.ai().extend("internal-gateway", async |_app, _definition| {
+            Ok(InternalGateway {
+                endpoint: "https://llm.internal".into(),
+            })
+        });
+    })
 ```
 
-You only need to implement `stream_step`. `TextProvider::generate_step` has a default implementation that collects `stream_step`, and you may override it when your provider has a faster non-streaming endpoint.
+Laravel invokes the factory lazily on first use, passing the [container](container.md) and the provider's `definition` so you can resolve shared singletons or read custom settings from the definition.
+
+If you are shipping a custom provider in a package, register the driver by calling `app.ai().extend(...)` inside your [service provider's](packages.md#service-providers) `register` method so applications can reference it by name in their `Ai` configuration.
 
 <a name="prompts-and-agents"></a>
 ## Prompts and agents
@@ -376,22 +407,7 @@ use laravel::ai::{self, Agent};
 pub struct TicketSummarizer;
 ```
 
-Call unit-struct agents directly, or return `Response<T>` straight from a route handler:
-
-```rust
-use laravel::ai::{self, Agent};
-use laravel::http::Request;
-
-pub async fn summarize(request: Request) -> laravel::Result<ai::Response<String>> {
-    TicketSummarizer
-        .prompt(request.input("ticket")?)
-        .await
-}
-```
-
-`Response<String>` implements `Display`, `AsRef<str>`, and `IntoResponse` (returning `200 OK` plain text). A `Response<T>` with a structured output type returns `200 OK` JSON, and a response paused for tool approval returns `202 Accepted` JSON containing `pending_approvals`.
-
-When an agent needs per-invocation state, dynamic instructions, or custom loop hooks, put `#[ai::agent]` on `impl Agent for MyAgent` instead:
+When an agent needs per-invocation state, dynamic instructions, or custom loop hooks, implement the `Agent` trait on your struct and place `#[ai::agent]` on the `impl` block instead:
 
 ```rust
 use laravel::ai::{self, Agent};
@@ -414,37 +430,161 @@ impl Agent for BillingAgent {
 }
 ```
 
-Any option declared in `#[ai::agent(...)]` can be overridden on a single call through the `PendingPrompt` builder:
+<a name="invoking-agents"></a>
+### Invoking agents
+
+Once you have defined an agent, call `.prompt(...)` on an instance of it and await the result anywhere in your application, such as a route handler, queued job, or console command:
 
 ```rust
-let reply = BillingAgent { account_id: 42 }
+use laravel::ai::Agent;
+
+use crate::ai::agents::TicketSummarizer;
+
+let response = TicketSummarizer
+    .prompt(&ticket.body)
+    .await?;
+
+let summary = &response.output;
+```
+
+Any option declared in `#[ai::agent(...)]` can be overridden for a single call through the `PendingPrompt` builder before awaiting:
+
+```rust
+use laravel::ai::Agent;
+
+use crate::ai::agents::BillingAgent;
+
+let response = BillingAgent { account_id: 42 }
     .prompt("Why was my invoice higher this month?")
     .model("claude-opus-5-5")
     .max_steps(5)
     .await?;
 ```
 
-The returned `Response<T>` carries `output`, `text`, `reasoning`, `usage`, `steps`, `messages`, `citations`, `provider`, `model`, `finish_reason`, and `stopped_by`.
+#### Inspecting the response
+
+`Response<T>` holds the parsed `output` (`String` for plain-text agents, or your [structured output](#structured-output) type) alongside the raw final-step `text`, any model `reasoning`, `citations` collected from web search tools, and the `provider` and `model` that answered:
+
+```rust
+let response = BillingAgent { account_id: 42 }
+    .prompt("Why was my invoice higher this month?")
+    .await?;
+
+// Plain-text responses implement Display and AsRef<str>...
+let reply = &response.output;
+
+if !response.reasoning.is_empty() {
+    tracing::debug!(reasoning = %response.reasoning, "Model reasoning");
+}
+
+for citation in &response.citations {
+    tracing::info!(url = %citation.url, "Cited source");
+}
+```
+
+#### Token usage and steps
+
+Every response aggregates token counts across all steps in `response.usage`. `input_tokens` holds the total prompt tokens sent to the model (including any cached tokens), `output_tokens` holds the total completion tokens generated (including any reasoning tokens), and `total_tokens()` returns their sum:
+
+```rust
+tracing::info!(
+    provider = %response.provider,
+    model = %response.model,
+    input_tokens = response.usage.input_tokens,
+    output_tokens = response.usage.output_tokens,
+    total_tokens = response.usage.total_tokens(),
+    steps = response.steps.len(),
+    stopped_by = ?response.stopped_by,
+    "Agent run completed",
+);
+```
+
+When a provider reports [prompt caching](#prompt-caching) or reasoning usage, `cache_read_input_tokens`, `cache_write_input_tokens`, and `reasoning_tokens` hold those optional counts. Call `uncached_input_tokens()` when you need the number of input tokens that were neither read from nor written to cache:
+
+```rust
+let cached = response.usage.cache_read_input_tokens.unwrap_or(0);
+let uncached = response.usage.uncached_input_tokens();
+```
+
+`response.steps` records every completed model turn in order, while `response.stopped_by` tells you why the loop ended (for example, `StoppedBy::Model`, `StoppedBy::MaxSteps`, or `StoppedBy::Approval`).
+
+#### Returning responses from handlers
+
+`Response<T>` implements `IntoResponse`, so you can return an awaited prompt directly from a route handler:
+
+```rust
+use laravel::ai::{self, Agent};
+use laravel::prelude::*;
+
+use crate::ai::agents::TicketSummarizer;
+
+#[laravel::input]
+pub struct SummarizeTicket {
+    #[validate(required)]
+    pub ticket: String,
+}
+
+pub async fn summarize(
+    Valid(input): Valid<SummarizeTicket>,
+) -> laravel::Result<ai::Response<String>> {
+    TicketSummarizer.prompt(&input.ticket).await
+}
+```
+
+Awaiting `.prompt(...).await` waits for the full generation to finish before sending a single HTTP response; it does not stream. `Response<String>` returns `200 OK` plain text, a `Response<T>` with a structured output type returns `200 OK` JSON, and a response paused for tool approval returns `202 Accepted` JSON containing `pending_approvals`.
+
+To stream tokens to the browser as they arrive, call `.stream()` instead as shown in [HTTP streams](#http-streams).
 
 <a name="attachments"></a>
 ### Attachments
 
-To send images, PDFs, or other documents alongside a prompt, call `attach` on the `PendingPrompt`. You may attach raw bytes, a remote URL, a file on a [storage disk](filesystem.md), or an `UploadedFile` from a multipart request:
+To send images, PDFs, or other documents alongside a prompt, pass an `ai::Attachment` to `.attach(...)` on any `PendingPrompt`.
+
+Use `Attachment::from_bytes` when you already have the file's contents in memory, or `Attachment::from_url` to pass a remote image or document by URL:
 
 ```rust
 use laravel::ai::{self, Attachment};
 
 let response = ai::prompt("Extract the invoice total from this PDF.")
-    .attach(Attachment::from_bytes(pdf_bytes, "application/pdf").with_filename("invoice.pdf"))
+    .attach(Attachment::from_bytes(pdf_bytes, "application/pdf"))
+    .await?;
+
+let description = ai::prompt("Describe what is shown in this screenshot.")
+    .attach(Attachment::from_url("https://example.com/screen.png", "image/png"))
     .await?;
 ```
 
-To pass an image by URL, use `Attachment::from_url`:
+To attach a file from your default [storage disk](filesystem.md), a named storage disk, or a local path relative to your application's base path, use `Attachment::from_storage`, `Attachment::from_storage_disk`, or `Attachment::from_path`. Each infers the MIME type and filename from the path and reads the file when the prompt runs:
 
 ```rust
-let response = ai::prompt("Describe what is shown in this screenshot.")
-    .attach(Attachment::from_url("https://example.com/screen.png", "image/png"))
+use laravel::ai::{self, Attachment};
+
+let response = ai::prompt("Summarize the line items on this invoice.")
+    .attach(Attachment::from_storage("invoices/2026-04.pdf"))
     .await?;
+
+let report = Attachment::from_storage_disk("s3", "reports/q1.pdf");
+let terms = Attachment::from_path("resources/terms.pdf");
+```
+
+To attach an [uploaded file](requests.md#files) from a multipart form submission, pass a reference to the `UploadedFile` into `Attachment::from_upload`:
+
+```rust
+use laravel::ai::{self, Attachment};
+
+let receipt = Attachment::from_upload(&input.receipt).await?;
+
+let response = ai::prompt("Extract the merchant name and total from this receipt.")
+    .attach(receipt)
+    .await?;
+```
+
+When you need to customize the display filename or override the inferred MIME type on any attachment, chain `.name(...)` and `.content_type(...)`:
+
+```rust
+let invoice = Attachment::from_storage("exports/42.bin")
+    .name("invoice-42.pdf")
+    .content_type("application/pdf");
 ```
 
 <a name="prompt-caching"></a>

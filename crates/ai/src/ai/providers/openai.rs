@@ -619,6 +619,9 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
                                         format!("data:{};base64,{data}", attachment.media_type)
                                     }
                                     AttachmentSource::Url { url } => url.clone(),
+                                    AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } => {
+                                        unreachable!("attachments are resolved before provider dispatch")
+                                    }
                                 };
                                 content.push(json!({ "type": "input_image", "image_url": url }));
                             } else {
@@ -637,6 +640,9 @@ fn encode_input(provider: &str, messages: &[Message]) -> Vec<Value> {
                                     }
                                     AttachmentSource::Url { url } => {
                                         content.push(json!({ "type": "input_file", "file_url": url }));
+                                    }
+                                    AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } => {
+                                        unreachable!("attachments are resolved before provider dispatch")
                                     }
                                 }
                             }

@@ -187,6 +187,16 @@ async fn execute_loop<A: Agent>(
         }
     }
 
+    if active_fake_rec.is_none() {
+        for message in &mut initial_messages {
+            for part in &mut message.content {
+                if let super::message::ContentPart::Attachment(attachment) = part {
+                    attachment.resolve().await?;
+                }
+            }
+        }
+    }
+
     let mut active_fake = active_fake_rec.map(|recording| ActiveFake {
         recording,
         recorded: super::fake::RecordedPrompt {

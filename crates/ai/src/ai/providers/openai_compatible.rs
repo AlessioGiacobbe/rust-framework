@@ -531,6 +531,9 @@ fn encode_messages(messages: &[Message]) -> Vec<Value> {
                                         format!("data:{};base64,{data}", attachment.media_type)
                                     }
                                     AttachmentSource::Url { url } => url.clone(),
+                                    AttachmentSource::Path { .. } | AttachmentSource::Storage { .. } => {
+                                        unreachable!("attachments are resolved before provider dispatch")
+                                    }
                                 };
                                 parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
                             }
