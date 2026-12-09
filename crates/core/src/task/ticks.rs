@@ -246,6 +246,8 @@ impl Tick {
             "tick",
             tick = label,
             otel.name = label,
+            sentry.name = label,
+            sentry.op = "tick",
             otel.status_code = tracing::field::Empty,
         )
     }

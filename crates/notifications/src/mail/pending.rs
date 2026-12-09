@@ -395,6 +395,8 @@ pub(super) fn render<M: Mailable>(context: &Context, mailable: &M, envelope: Env
         target: MAIL_TARGET,
         "mail",
         otel.name = "mail.render",
+        sentry.name = "mail.render",
+        sentry.op = "mail.render",
         otel.status_code = tracing::field::Empty,
         mail.mailable = type_name::<M>(),
         mail.message.id = %id,

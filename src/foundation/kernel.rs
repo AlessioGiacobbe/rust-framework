@@ -619,6 +619,8 @@ fn request_span(request: &mut axum::extract::Request, id: &RequestId, scheme: &s
         route = tracing::field::Empty,
         otel.name = otel_method.name,
         otel.kind = "server",
+        sentry.name = otel_method.name,
+        sentry.op = "http.server",
         otel.status_code = tracing::field::Empty,
         http.request.method = otel_method.attribute,
         http.request.method_original = otel_method.original,

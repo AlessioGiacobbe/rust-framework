@@ -457,12 +457,19 @@ async fn commands_run_in_a_span_that_holds_their_lines_and_failures() {
     app.command("cache:clear missing-store").await.assert_exit_code(1);
 
     let spans = |line: &Value| line["spans"].clone();
-    let command = serde_json::json!([{ "name": "command", "command": "cache:clear", "otel.name": "cache:clear" }]);
+    let command = serde_json::json!([{ "name": "command", "command": "cache:clear", "otel.name": "cache:clear", "sentry.name": "cache:clear", "sentry.op": "console.command" }]);
     assert_eq!(
         spans(&lines.find("Cache flushed")),
         serde_json::json!([
-            { "name": "command", "command": "cache:clear", "otel.name": "cache:clear" },
-            { "name": "cache", "cache.store": "memory", "otel.kind": "client", "otel.name": "cache.flush" },
+            { "name": "command", "command": "cache:clear", "otel.name": "cache:clear", "sentry.name": "cache:clear", "sentry.op": "console.command" },
+            {
+                "name": "cache",
+                "cache.store": "memory",
+                "otel.kind": "client",
+                "otel.name": "cache.flush",
+                "sentry.name": "cache.flush",
+                "sentry.op": "cache.flush",
+            },
         ]),
     );
     assert_eq!(spans(&lines.find("cache store `missing-store` isn't defined")), command);
@@ -482,12 +489,26 @@ async fn commands_run_in_a_span_that_holds_their_lines_and_failures() {
             "name": "command",
             "command": "cache:clear",
             "otel.name": "cache:clear",
+            "sentry.name": "cache:clear",
+            "sentry.op": "console.command",
             "otel.status_code": "error",
             "process.exit.code": 1,
         }]),
         "the command span has its exit code once it's finished",
     );
     assert!(finished[0]["fields"]["duration_ms"].as_f64().is_some());
+}
+
+#[tokio::test]
+async fn request_spans_are_named_for_sentry_by_their_route() {
+    let (lines, _guard) = Lines::capture();
+
+    app(Env::default()).get("/users/42").await.assert_ok();
+
+    let request = &lines.find("looking up the user")["spans"][0];
+    assert_eq!(request["name"], "request", "{request}");
+    assert_eq!(request["sentry.name"], "GET /users/{user}", "{request}");
+    assert_eq!(request["sentry.op"], "http.server", "{request}");
 }
 
 #[test]

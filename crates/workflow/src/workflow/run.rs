@@ -730,6 +730,8 @@ where
         workflow.step = %name,
         workflow.attempt = i64::from(tries),
         otel.name = %format_args!("step {name}"),
+        sentry.name = %format_args!("step {name}"),
+        sentry.op = "workflow.step",
         otel.status_code = tracing::field::Empty,
     );
     let current = CurrentStep {

@@ -976,11 +976,8 @@ pub(super) fn attach_current_route(
     if let Some(span) = parts.extensions.get::<crate::foundation::telemetry::RequestSpan>() {
         span.0.record("route", route.uri.as_ref());
         span.0.record("http.route", route.uri.as_ref());
-        #[cfg(feature = "opentelemetry")]
-        {
-            let method = crate::foundation::telemetry::http_method(parts.method.as_str()).name;
-            crate::foundation::telemetry::rename(&span.0, format!("{method} {}", route.uri));
-        }
+        let method = crate::foundation::telemetry::http_method(parts.method.as_str()).name;
+        crate::foundation::telemetry::rename(&span.0, format!("{method} {}", route.uri));
     }
     if !recorded {
         parts.extensions.insert(crate::container::RouteLocation(route.location));

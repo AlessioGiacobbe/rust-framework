@@ -1186,6 +1186,8 @@ pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
         "db_query",
         otel.name = system,
         otel.kind = "client",
+        sentry.name = system,
+        sentry.op = "db",
         otel.status_code = tracing::field::Empty,
         db.system.name = system,
         db.operation.name = tracing::field::Empty,
@@ -1204,9 +1206,11 @@ pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
         if let Some(collection) = collection {
             let name = format!("{operation} {collection}");
             span.record("otel.name", name.as_str());
+            span.record("sentry.name", name.as_str());
             span.record("db.collection.name", collection.as_str());
         } else {
             span.record("otel.name", operation.as_str());
+            span.record("sentry.name", operation.as_str());
         }
     }
 

@@ -586,6 +586,8 @@ impl CommandsInternals for Commands {
                 "command",
                 command = %name,
                 otel.name = %name,
+                sentry.name = %name,
+                sentry.op = "console.command",
                 otel.status_code = tracing::field::Empty,
                 process.exit.code = tracing::field::Empty,
             );

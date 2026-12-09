@@ -93,6 +93,8 @@ async fn advance_run(
         workflow.run = %id,
         workflow.name = %record.workflow,
         otel.name = %format_args!("workflow {}", record.workflow),
+        sentry.name = %format_args!("workflow {}", record.workflow),
+        sentry.op = "workflow",
         otel.status_code = tracing::field::Empty,
     );
     let advanced = advancing

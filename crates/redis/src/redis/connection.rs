@@ -376,6 +376,8 @@ impl Connection {
             "redis",
             otel.name = tracing::field::Empty,
             otel.kind = "client",
+            sentry.name = tracing::field::Empty,
+            sentry.op = "db.redis",
             otel.status_code = tracing::field::Empty,
             db.system.name = "redis",
             db.operation.name = tracing::field::Empty,
@@ -383,6 +385,7 @@ impl Connection {
         if !span.is_disabled() {
             let command = cmd.map_or_else(|| "PIPELINE".to_owned(), command_name);
             span.record("otel.name", command.as_str());
+            span.record("sentry.name", command.as_str());
             span.record("db.operation.name", command.as_str());
         }
 

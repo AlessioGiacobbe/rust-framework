@@ -324,6 +324,8 @@ impl Invocation {
                 "scheduled_task",
                 task = %task.description,
                 otel.name = %task.description,
+                sentry.name = %task.description,
+                sentry.op = "schedule.task",
                 otel.status_code = tracing::field::Empty,
             )
         };

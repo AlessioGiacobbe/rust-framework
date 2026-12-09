@@ -968,6 +968,8 @@ fn is_telemetry_field(name: &str) -> bool {
         "otel.name"
             | "otel.kind"
             | "otel.status_code"
+            | "sentry.name"
+            | "sentry.op"
             | "http.request.method"
             | "http.request.method_original"
             | "http.route"
