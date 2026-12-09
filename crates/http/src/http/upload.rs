@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::input;
 use super::middleware::limits;
-use super::request::{BodyKind, is_over_limit};
+use super::request::{BodyKind, body_timed_out, is_over_limit, is_timed_out};
 use crate::error::{Error, Result};
 use crate::http::client::Attachment;
 
@@ -379,9 +379,12 @@ async fn next_chunk(field: &mut multer::Field<'_>, limit: usize) -> Result<Optio
 
 fn multipart_error(error: &multer::Error, limit: usize) -> Error {
     let too_large = matches!(error, multer::Error::StreamReadFailed(source) if is_over_limit(&***source));
+    let timed_out = matches!(error, multer::Error::StreamReadFailed(source) if is_timed_out(&***source));
 
     if too_large {
         limits::too_large(BodyKind::Multipart, limit)
+    } else if timed_out {
+        body_timed_out()
     } else {
         crate::abort_with(StatusCode::BAD_REQUEST, format!("Invalid multipart body: {error}"))
     }
@@ -389,16 +392,9 @@ fn multipart_error(error: &multer::Error, limit: usize) -> Error {
 
 const PEEKED: usize = 64 * 1024;
 
-/// A text field of a multipart body, such as `_method` or `_token`, when the field comes before
-/// any file. Reading the field doesn't consume the body. The returned body replays the bytes
-/// already read, followed by the rest. That way, middleware writes no files, and the route reads
-/// the upload once, under its own limit, even through an extractor that streams it.
-///
-/// One parser reads the body as it arrives, so each byte is parsed once, however the client
-/// splits the body into chunks.
-pub async fn peek_field(body: Body, content_type: &str, name: &str) -> (Option<String>, Body) {
+pub async fn peek_field(body: Body, content_type: &str, name: &str) -> Result<(Option<String>, Body)> {
     let Ok(boundary) = multer::parse_boundary(content_type) else {
-        return (None, body);
+        return Ok((None, body));
     };
 
     let peeking = Arc::new(Mutex::new(Peeking {
@@ -430,15 +426,18 @@ pub async fn peek_field(body: Body, content_type: &str, name: &str) -> (Option<S
     };
 
     let mut peeking = peeking.lock().unwrap_or_else(PoisonError::into_inner);
-    let read = std::mem::take(&mut peeking.read).freeze();
     let failed = peeking.failed.take();
+    if failed.as_ref().is_some_and(|error| is_timed_out(error)) {
+        return Err(body_timed_out());
+    }
+    let read = std::mem::take(&mut peeking.read).freeze();
     let rest = std::mem::take(&mut peeking.body);
 
     let replayed = futures_util::stream::iter((!read.is_empty()).then_some(Ok(read)))
         .chain(futures_util::stream::iter(failed.map(Err)))
         .chain(rest.into_data_stream());
 
-    (value, Body::from_stream(replayed))
+    Ok((value, Body::from_stream(replayed)))
 }
 
 struct Peeking {
@@ -540,7 +539,8 @@ mod tests {
             peek_field(in_pieces(&form, 1), CONTENT_TYPE, "_method"),
         )
         .await
-        .expect("each byte is parsed once, not once for every byte after it");
+        .expect("each byte is parsed once, not once for every byte after it")
+        .unwrap();
 
         assert_eq!(method.as_deref(), Some("PUT"));
         assert_eq!(replayed(body).await, form);
@@ -579,9 +579,40 @@ mod tests {
     async fn only_so_much_is_read_looking_for_the_method() {
         let form = form(PEEKED + 1);
 
-        let (method, body) = peek_field(in_pieces(&form, 1024), CONTENT_TYPE, "_method").await;
+        let (method, body) = peek_field(in_pieces(&form, 1024), CONTENT_TYPE, "_method")
+            .await
+            .unwrap();
 
         assert_eq!(method, None);
         assert_eq!(replayed(body).await, form);
+    }
+
+    #[tokio::test]
+    async fn a_body_timeout_while_peeking_fails_with_408() {
+        let chunks: Vec<std::result::Result<Bytes, crate::http::request::BodyTimedOut>> =
+            vec![Err(crate::http::request::BodyTimedOut)];
+        let body = Body::from_stream(futures_util::stream::iter(chunks));
+
+        let error = peek_field(body, CONTENT_TYPE, "_method").await.unwrap_err();
+
+        assert_eq!(error.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn other_stream_errors_while_peeking_are_left_for_the_next_reader() {
+        let start = "--b\r\nContent-Disposition: form-data; name=\"bio\"\r\n\r\nhello";
+        let chunks = vec![Ok(Bytes::from(start)), Err(std::io::Error::other("reset"))];
+
+        let (method, mut body) = peek_field(
+            Body::from_stream(futures_util::stream::iter(chunks)),
+            CONTENT_TYPE,
+            "_method",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(method, None);
+        assert_eq!(body.frame().await.unwrap().unwrap().into_data().unwrap(), start);
+        assert!(body.frame().await.unwrap().is_err());
     }
 }

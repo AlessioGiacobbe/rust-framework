@@ -312,17 +312,15 @@ impl Request {
         self.loaded.is_none() && self.body_kind() == BodyKind::Multipart
     }
 
-    /// A text field of an unread multipart body, read without consuming the body, so no files are
-    /// written. Returns `None` when the body isn't an unread multipart body or has no such field.
-    pub(crate) async fn peek_field(&mut self, name: &str) -> Option<String> {
+    pub(crate) async fn peek_field(&mut self, name: &str) -> Result<Option<String>> {
         if !self.has_unread_multipart() {
-            return None;
+            return Ok(None);
         }
         let content_type = self.header(header::CONTENT_TYPE).unwrap_or_default().to_owned();
         let body = std::mem::take(self.body.get_mut());
-        let (value, body) = upload::peek_field(body, &content_type, name).await;
+        let (value, body) = upload::peek_field(body, &content_type, name).await?;
         self.body = SyncWrapper::new(body);
-        value
+        Ok(value)
     }
 
     pub(crate) fn max_body(&self) -> Option<usize> {
@@ -340,8 +338,10 @@ impl Request {
     /// ten times the `LimitBody`, when a multipart form is larger than its
     /// [`LimitUploads`](crate::http::middleware::LimitUploads) (16 MB by default), when a
     /// multipart form's text fields together are larger than the `LimitBody`, or when a form has
-    /// more fields or files than the `server` config section allows. It fails with `400 Bad
-    /// Request` when the body can't be read or isn't valid for its content type.
+    /// more fields or files than the `server` config section allows. It fails with `408 Request
+    /// Timeout` when the client stops sending the body for the `server` config section's
+    /// `body_timeout`, and with `400 Bad Request` when the body can't be read or isn't valid for
+    /// its content type.
     pub async fn load_input(&mut self) -> Result<()> {
         let limit = self.max_body().unwrap_or(usize::MAX);
 
@@ -380,6 +380,8 @@ impl Request {
         let bytes = read_body(body, limit).await.map_err(|error| {
             if is_over_limit(&error) {
                 limits::too_large(kind, limit)
+            } else if is_timed_out(&error) {
+                body_timed_out()
             } else {
                 Error::new(StatusCode::BAD_REQUEST, error)
             }
@@ -880,6 +882,38 @@ pub(crate) fn is_over_limit(error: &(dyn StdError + 'static)) -> bool {
     std::iter::successors(Some(error), |&error| error.source()).any(<dyn StdError>::is::<LengthLimitError>)
 }
 
+#[derive(Debug)]
+pub struct BodyTimedOut;
+
+impl fmt::Display for BodyTimedOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the request body stopped arriving")
+    }
+}
+
+impl StdError for BodyTimedOut {}
+
+pub(crate) fn is_timed_out(error: &(dyn StdError + 'static)) -> bool {
+    std::iter::successors(Some(error), |&error| error.source()).any(<dyn StdError>::is::<BodyTimedOut>)
+}
+
+pub(crate) fn body_timed_out() -> Error {
+    crate::abort_with(StatusCode::REQUEST_TIMEOUT, "The request body took too long to arrive.")
+}
+
+pub(crate) async fn within_body_timeout<T>(
+    timeout: std::time::Duration,
+    read: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    if timeout.is_zero() {
+        return read.await;
+    }
+
+    tokio::time::timeout(timeout, read)
+        .await
+        .unwrap_or_else(|_| Err(body_timed_out()))
+}
+
 fn is_param(key: &str, name: &str) -> bool {
     key == name || key.strip_prefix(name).is_some_and(|rest| rest.starts_with('['))
 }
@@ -1138,7 +1172,7 @@ mod tests {
         let most_held = Arc::new(AtomicUsize::new(0));
         let mut request = sent_a_byte_per_read(content_type, body, &most_held);
 
-        request.peek_field("_method").await;
+        request.peek_field("_method").await.unwrap();
         request.load_input().await.unwrap();
 
         assert_eq!(
