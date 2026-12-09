@@ -824,6 +824,67 @@ async fn anthropic_wire_adapter_sends_expected_request_and_parses_json_and_sse()
 }
 
 #[tokio::test]
+async fn anthropic_sse_error_events_preserve_typed_errors_status_and_code() {
+    use laravel::ai::{InsufficientCredits, Overloaded, ProviderError, RateLimited};
+
+    let app = test_app();
+
+    app.scope(async || {
+        let sse_error = |err_type: &str, message: &str| {
+            format!(
+                "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{err_type}\",\"message\":\"{message}\"}}}}\n\n"
+            )
+        };
+
+        let _http_fake = client::fake()
+            .with(
+                "https://sse-errors.anthropic.test/v1/messages",
+                client::sequence()
+                    .push(client::response().body(sse_error("overloaded_error", "Overloaded")))
+                    .push(client::response().body(sse_error("rate_limit_error", "Too many requests")))
+                    .push(client::response().body(sse_error("billing_error", "Credit balance is too low")))
+                    .push(client::response().body(sse_error("invalid_request_error", "Bad prompt")))
+                    .push(client::response().body(sse_error("api_error", "Internal failure"))),
+            )
+            .prevent_stray_requests();
+
+        let provider = || Anthropic::with_api_key("sk-ant-test").base_url("https://sse-errors.anthropic.test/v1");
+
+        let overloaded = ai::prompt("Hi").provider(provider()).stream().finish().await.unwrap_err();
+        assert!(overloaded.is::<Overloaded>(), "expected Overloaded, got: {overloaded:?}");
+
+        let rate_limited = ai::prompt("Hi").provider(provider()).stream().finish().await.unwrap_err();
+        assert!(
+            rate_limited.is::<RateLimited>(),
+            "expected RateLimited, got: {rate_limited:?}"
+        );
+
+        let billing = ai::prompt("Hi").provider(provider()).stream().finish().await.unwrap_err();
+        assert!(
+            billing.is::<InsufficientCredits>(),
+            "expected InsufficientCredits, got: {billing:?}"
+        );
+
+        let invalid = ai::prompt("Hi").provider(provider()).stream().finish().await.unwrap_err();
+        let invalid_err = invalid
+            .downcast_ref::<ProviderError>()
+            .expect("invalid_request_error should downcast to ProviderError");
+        assert_eq!(invalid_err.status, Some(400));
+        assert_eq!(invalid_err.code.as_deref(), Some("invalid_request_error"));
+        assert!(!invalid_err.failoverable);
+
+        let api_err = ai::prompt("Hi").provider(provider()).stream().finish().await.unwrap_err();
+        let api_err = api_err
+            .downcast_ref::<ProviderError>()
+            .expect("api_error should downcast to ProviderError");
+        assert_eq!(api_err.status, Some(500));
+        assert_eq!(api_err.code.as_deref(), Some("api_error"));
+        assert!(api_err.failoverable);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn openai_responses_wire_adapter_and_provider_failover() {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))

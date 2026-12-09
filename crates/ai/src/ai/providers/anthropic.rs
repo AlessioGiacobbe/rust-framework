@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::{map_http_error, map_laravel_cloud_http_error};
 use crate::ai::config::Anthropic;
-use crate::ai::error::ProviderError;
+use crate::ai::error::{InsufficientCredits, Overloaded, ProviderError, RateLimited};
 use crate::ai::message::{
     AttachmentSource, Citation, ContentPart, FinishReason, Message, ReasoningEffort, ReplayBlock, Role, Usage,
 };
@@ -488,13 +488,7 @@ impl AnthropicStreamState {
                     .pointer("/error/type")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let failoverable = matches!(error_type, "overloaded_error" | "rate_limit_error" | "api_error");
-                return Err(Error::from(ProviderError::new(
-                    &self.provider,
-                    None,
-                    message,
-                    failoverable,
-                )));
+                return Err(map_anthropic_stream_error(&self.provider, error_type, message));
             }
             _ => {}
         }
@@ -885,6 +879,36 @@ fn apply_anthropic_usage(usage: &mut Usage, raw: &Value) {
     }
     if let Some(output) = raw.get("output_tokens").and_then(Value::as_u64) {
         usage.output_tokens = output;
+    }
+}
+
+fn map_anthropic_stream_error(provider: &str, error_type: &str, message: &str) -> Error {
+    let lower = message.to_ascii_lowercase();
+    if error_type == "billing_error"
+        || lower.contains("credit balance is too low")
+        || lower.contains("insufficient credits")
+    {
+        return Error::from(InsufficientCredits::new(provider, message));
+    }
+
+    match error_type {
+        "overloaded_error" => Error::from(Overloaded::new(provider, message, None)),
+        "rate_limit_error" => Error::from(RateLimited::new(provider, message, None)),
+        "invalid_request_error" => {
+            Error::from(ProviderError::new(provider, Some(400), message, false).with_code(error_type))
+        }
+        "authentication_error" => {
+            Error::from(ProviderError::new(provider, Some(401), message, false).with_code(error_type))
+        }
+        "permission_error" => {
+            Error::from(ProviderError::new(provider, Some(403), message, false).with_code(error_type))
+        }
+        "not_found_error" => Error::from(ProviderError::new(provider, Some(404), message, false).with_code(error_type)),
+        "request_too_large" => {
+            Error::from(ProviderError::new(provider, Some(413), message, false).with_code(error_type))
+        }
+        "api_error" => Error::from(ProviderError::new(provider, Some(500), message, true).with_code(error_type)),
+        _ => Error::from(ProviderError::new(provider, None, message, false).with_code(error_type)),
     }
 }
 

@@ -90,8 +90,10 @@ impl InsufficientCredits {
 pub struct ProviderError {
     /// The provider name.
     pub provider: String,
-    /// HTTP status code, when the provider sent an HTTP response.
+    /// HTTP status code, when the provider sent an HTTP response or a stream error maps to one.
     pub status: Option<u16>,
+    /// Provider-reported error type or code (such as `invalid_request_error` or `api_error`), when present.
+    pub code: Option<String>,
     /// Error message from the provider or transport.
     pub message: String,
     /// Whether this error is safe to fail over to another provider.
@@ -110,9 +112,20 @@ impl ProviderError {
         Self {
             provider: provider.into(),
             status,
+            code: None,
             message: message.into(),
             failoverable,
         }
+    }
+
+    /// Attach a provider-reported error type or code to this error.
+    #[must_use]
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        let code = code.into();
+        if !code.is_empty() {
+            self.code = Some(code);
+        }
+        self
     }
 }
 

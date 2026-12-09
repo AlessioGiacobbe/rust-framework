@@ -973,7 +973,7 @@ use serde_json::json;
 use crate::ai::agents::SupportAgent;
 
 #[laravel::test]
-async fn support_agent_looks_up_orders() {
+async fn support_agent_looks_up_orders(_app: Application) {
     let fake = SupportAgent::fake()
         .script([
             Reply::call("lookup_order", json!({ "order_id": 42 })),

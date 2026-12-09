@@ -131,7 +131,15 @@ pub(crate) fn map_http_error(provider: &str, response: &Response) -> Error {
     }
 
     let failoverable = status >= 500 || status == 408;
-    Error::from(ProviderError::new(provider, Some(status), message, failoverable))
+    let mut err = ProviderError::new(provider, Some(status), message, failoverable);
+    if let Some(code) = parsed.as_ref().and_then(|v| {
+        v.pointer("/error/type")
+            .or_else(|| v.pointer("/error/code"))
+            .and_then(Value::as_str)
+    }) {
+        err = err.with_code(code);
+    }
+    Error::from(err)
 }
 
 /// Map an unsuccessful HTTP response from the Laravel Cloud AI Model Gateway into a typed AI error.
