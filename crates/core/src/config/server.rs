@@ -41,7 +41,7 @@ pub struct Server {
     /// a `408` response, or `0` to wait forever, read from `SERVER_BODY_TIMEOUT`. Global
     /// middleware that reads the body before routing, such as `SpoofMethods`, gets this long in
     /// all, so a client sending its body a byte at a time can't hold the request there.
-    #[env("SERVER_BODY_TIMEOUT", seconds, default = 30)]
+    #[env("SERVER_BODY_TIMEOUT", seconds, default = 60)]
     pub body_timeout: ExactDuration,
     /// How many files one request may upload. The body limit caps the total size of the files
     /// but not their number, and the server writes each upload to a temporary file. A request

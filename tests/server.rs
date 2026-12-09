@@ -71,10 +71,10 @@ fn the_server_is_configured_from_the_environment() {
 }
 
 #[test]
-fn request_bodies_may_pause_for_30_seconds_by_default() {
+fn request_bodies_may_pause_for_60_seconds_by_default() {
     let server = laravel::config::server::Server::from_env(&Env::default());
 
-    assert_eq!(server.body_timeout, Duration::from_secs(30));
+    assert_eq!(server.body_timeout, Duration::from_secs(60));
 }
 
 #[test]
