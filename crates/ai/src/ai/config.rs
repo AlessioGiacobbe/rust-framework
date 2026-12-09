@@ -10,16 +10,19 @@ use crate::config::{__Builtin, Config, DriverSettings, Env};
 /// ```
 /// use laravel::ai::Model;
 ///
-/// let explicit: Model = "claude-sonnet-4-5".into();
+/// let explicit: Model = "claude-sonnet-5-5".into();
 /// let cheapest = Model::Cheapest;
+/// let balanced = Model::Balanced;
 /// let smartest = Model::Smartest;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Model {
-    /// A provider-specific model ID, such as `claude-sonnet-4-5` or `gpt-5`.
+    /// A provider-specific model ID, such as `claude-sonnet-5-5` or `gpt-6.2-sol`.
     Named(String),
     /// The provider's configured cheapest text model.
     Cheapest,
+    /// The provider's configured balanced (default) text model.
+    Balanced,
     /// The provider's configured smartest text model.
     Smartest,
 }
@@ -215,12 +218,12 @@ impl ProviderConfig {
         match model {
             Some(Model::Named(name)) => Some(name.clone()),
             Some(Model::Cheapest) => self.cheapest_model().map(str::to_owned),
+            Some(Model::Balanced) | None => self.balanced_model().map(str::to_owned),
             Some(Model::Smartest) => self.smartest_model().map(str::to_owned),
-            None => self.default_model().map(str::to_owned),
         }
     }
 
-    /// The provider's default text model, if it has one.
+    /// The provider's default (balanced) text model, if it has one.
     #[must_use]
     pub fn default_model(&self) -> Option<&str> {
         match self {
@@ -232,6 +235,12 @@ impl ProviderConfig {
             Self::Custom(c) => c.default_model.as_deref(),
             Self::Failover(_) => None,
         }
+    }
+
+    /// The provider's balanced text model (matches [`Self::default_model`]).
+    #[must_use]
+    pub fn balanced_model(&self) -> Option<&str> {
+        self.default_model()
     }
 
     /// The provider's cheapest text model, if it has one.
@@ -289,9 +298,9 @@ impl Default for Anthropic {
             api_key: None,
             base_url: "https://api.anthropic.com/v1".to_owned(),
             version: "2023-06-01".to_owned(),
-            default_model: "claude-sonnet-4-5".to_owned(),
-            cheapest_model: "claude-haiku-4-5".to_owned(),
-            smartest_model: "claude-opus-4-5".to_owned(),
+            default_model: "claude-sonnet-5-5".to_owned(),
+            cheapest_model: "claude-haiku-5-5".to_owned(),
+            smartest_model: "claude-fable-5-2".to_owned(),
         }
     }
 }
@@ -424,9 +433,9 @@ impl Default for OpenAi {
             base_url: "https://api.openai.com/v1".to_owned(),
             organization: None,
             project: None,
-            default_model: "gpt-5".to_owned(),
-            cheapest_model: "gpt-5-mini".to_owned(),
-            smartest_model: "gpt-5".to_owned(),
+            default_model: "gpt-6.2-sol".to_owned(),
+            cheapest_model: "gpt-6-luna".to_owned(),
+            smartest_model: "gpt-6.2-astra".to_owned(),
         }
     }
 }
@@ -566,7 +575,7 @@ impl Default for Gemini {
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_owned(),
             headers: BTreeMap::new(),
             default_model: "gemini-4-hydrogen".to_owned(),
-            cheapest_model: "gemini-3.1-flash-lite".to_owned(),
+            cheapest_model: "gemini-3.5-flash-lite".to_owned(),
             smartest_model: "gemini-4-carbon".to_owned(),
         }
     }
@@ -705,8 +714,8 @@ impl Default for LaravelCloud {
             version: "2023-06-01".to_owned(),
             anthropic_beta: None,
             headers: BTreeMap::new(),
-            default_model: "anthropic/claude-sonnet-5".to_owned(),
-            cheapest_model: "anthropic/claude-haiku-4-5".to_owned(),
+            default_model: "anthropic/claude-sonnet-5-5".to_owned(),
+            cheapest_model: "anthropic/claude-haiku-5-5".to_owned(),
             smartest_model: "anthropic/claude-opus-5-5".to_owned(),
         }
     }

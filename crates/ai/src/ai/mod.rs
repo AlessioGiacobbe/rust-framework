@@ -83,7 +83,7 @@ pub fn prompt(text: impl Into<String>) -> PendingPrompt<AnonymousAgent<String>> 
 ///
 /// # async fn example() -> laravel::Result<()> {
 /// let response = ai::agent("You are a concise copy editor.")
-///     .model("claude-sonnet-4-5")
+///     .model("claude-sonnet-5-5")
 ///     .prompt("Tighten this paragraph: ...")
 ///     .await?;
 /// # Ok(()) }

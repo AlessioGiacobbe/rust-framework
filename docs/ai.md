@@ -42,7 +42,7 @@ The `laravel::ai` module gives your application a unified interface for text gen
 use laravel::ai;
 
 #[ai::agent(
-    model = "claude-sonnet-4-5",
+    model = "claude-sonnet-5-5",
     instructions = "You are a concise customer support assistant.",
     tools = [lookup_order],
 )]
@@ -88,9 +88,9 @@ Laravel reads your provider settings from environment variables. Set an API key 
 | --- | --- | --- |
 | `AI_PROVIDER` | `anthropic` | Selects the default provider: `anthropic`, `openai`, `gemini`, `laravel-cloud`, `ollama`, or a custom name you add in config. |
 | `ANTHROPIC_API_KEY` | None | API key for the built-in `anthropic` provider (Messages API). |
-| `ANTHROPIC_MODEL` | `claude-sonnet-4-5` | Default model for `anthropic`. Override tiers with `ANTHROPIC_CHEAPEST_MODEL` and `ANTHROPIC_SMARTEST_MODEL`. |
+| `ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Default model for `anthropic`. Override tiers with `ANTHROPIC_CHEAPEST_MODEL` and `ANTHROPIC_SMARTEST_MODEL`. |
 | `OPENAI_API_KEY` | None | API key for the built-in `openai` provider (Responses API). |
-| `OPENAI_MODEL` | `gpt-5` | Default model for `openai`. Override tiers with `OPENAI_CHEAPEST_MODEL` and `OPENAI_SMARTEST_MODEL`. |
+| `OPENAI_MODEL` | `gpt-6.2-sol` | Default model for `openai`. Override tiers with `OPENAI_CHEAPEST_MODEL` and `OPENAI_SMARTEST_MODEL`. |
 | `GEMINI_API_KEY` | None | API key for the built-in `gemini` provider (Interactions API). Set `GEMINI_URL` to override the default base URL. |
 | `GEMINI_MODEL` | `gemini-4-hydrogen` | Default model for `gemini`. Override tiers with `GEMINI_CHEAPEST_MODEL` and `GEMINI_SMARTEST_MODEL`. |
 | `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY` | None | API key for the built-in `laravel-cloud` provider on [Laravel Cloud](https://laravel.com/cloud). Routes Claude models through the Anthropic Messages endpoint and other models through stateless Open Responses. |
@@ -124,7 +124,7 @@ use laravel::config::ai::{Ai, OpenAiCompatible, ProviderConfig};
 
 A failover provider tries each target in order whenever a provider returns a transient failure, such as a rate limit (`429`), an overloaded error (`529`), a server error (`5xx`), or a connection failure. Failover never retries client validation errors (`400`) and never switches providers after a stream has already sent tokens to the caller.
 
-Instead of hard-coding a model ID on an agent that runs across failover providers, pass a model tier such as `Model::Cheapest` or `Model::Smartest`:
+Instead of hard-coding a model ID on an agent that runs across failover providers, pass a model tier such as `Model::Cheapest`, `Model::Balanced`, or `Model::Smartest`:
 
 ```rust
 use laravel::ai::{self, Model};
@@ -135,7 +135,7 @@ let response = ai::prompt("Classify this ticket.")
     .await?;
 ```
 
-Each provider in the failover list resolves `Model::Cheapest` and `Model::Smartest` to its own configured tier model.
+Each provider in the failover list resolves `Model::Cheapest`, `Model::Balanced` (the provider's default model), and `Model::Smartest` to its own configured tier model.
 
 <a name="runtime-providers-and-user-keys"></a>
 ### Runtime providers and user keys
@@ -168,7 +168,7 @@ pub async fn answer(anthropic_key: &str, gemini_key: &str, question: &str) -> la
         .provider(Anthropic::with_api_key(anthropic_key))
         .fallback(Gemini::with_api_key(gemini_key))
         .fallback("openai")
-        .model(Model::Default)
+        .model(Model::Balanced)
         .await?;
 
     Ok(response.output)
@@ -259,7 +259,7 @@ When you need a quick generation without defining a dedicated agent struct, call
 use laravel::ai;
 
 let summary = ai::prompt("Summarize this changelog in two bullets.")
-    .model("claude-haiku-4-5")
+    .model("claude-haiku-5-5")
     .temperature(0.2)
     .await?
     .output;
@@ -287,7 +287,7 @@ use laravel::ai::{self, Agent};
 
 #[ai::agent(
     provider = "anthropic",
-    model = "claude-sonnet-4-5",
+    model = "claude-sonnet-5-5",
     instructions = "Summarize incoming support tickets in two concise sentences.",
     max_steps = 4,
 )]
@@ -321,7 +321,7 @@ pub struct BillingAgent {
 
 #[ai::agent(
     provider = "anthropic",
-    model = "claude-sonnet-4-5",
+    model = "claude-sonnet-5-5",
     max_steps = 10,
     timeout = 60.seconds(),
 )]
@@ -372,7 +372,7 @@ When an agent sends long instructions or many tool definitions on every turn, en
 
 ```rust
 #[ai::agent(
-    model = "claude-sonnet-4-5",
+    model = "claude-sonnet-5-5",
     cache_instructions,
     cache_tool_definitions,
 )]
@@ -419,7 +419,7 @@ pub enum Priority {
 #[derive(Default)]
 pub struct TriageAgent;
 
-#[ai::agent(model = "claude-sonnet-4-5")]
+#[ai::agent(model = "claude-sonnet-5-5")]
 impl Agent for TriageAgent {
     type Output = TicketTriage;
 
@@ -490,7 +490,7 @@ async fn lookup_order(
     Ok(json!({ "order_id": order_id, "status": status }))
 }
 
-#[ai::agent(model = "claude-sonnet-4-5", tools = [lookup_order, ai::tools::web_search()])]
+#[ai::agent(model = "claude-sonnet-5-5", tools = [lookup_order, ai::tools::web_search()])]
 impl Agent for SupportAgent {
     fn instructions(&self) -> String {
         "Answer questions about customer orders.".into()
@@ -618,7 +618,7 @@ use laravel::ai::{self, Agent, PendingStep, Stop};
 #[derive(Default)]
 pub struct ResearchAgent;
 
-#[ai::agent(model = "claude-haiku-4-5")]
+#[ai::agent(model = "claude-haiku-5-5")]
 impl Agent for ResearchAgent {
     fn instructions(&self) -> String {
         "Gather facts first, then synthesize a clear report.".into()

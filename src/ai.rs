@@ -15,7 +15,7 @@
 //! #[derive(Default)]
 //! struct SupportAgent;
 //!
-//! #[ai::agent(model = "claude-sonnet-4-5")]
+//! #[ai::agent(model = "claude-sonnet-5-5")]
 //! impl Agent for SupportAgent {
 //!     fn instructions(&self) -> String {
 //!         "You are a helpful customer support assistant.".into()

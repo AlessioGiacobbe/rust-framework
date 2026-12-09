@@ -1495,7 +1495,7 @@ async fn runtime_byok_providers_failover_custom_instances_and_fakes() {
                 "id": "msg_byok",
                 "type": "message",
                 "role": "assistant",
-                "model": "claude-sonnet-4-5",
+                "model": "claude-sonnet-5-5",
                 "content": [{ "type": "text", "text": text }],
                 "stop_reason": "end_turn",
                 "usage": { "input_tokens": 5, "output_tokens": 4 }
@@ -1592,11 +1592,11 @@ async fn runtime_byok_providers_failover_custom_instances_and_fakes() {
         assert_eq!(groq.provider, "groq");
         assert_eq!(groq.output, "Hello from Groq BYOK");
 
-        // 3. Heterogeneous runtime failover: Anthropic BYOK (429) -> Gemini BYOK (uses Gemini's own default model)...
+        // 3. Heterogeneous runtime failover: Anthropic BYOK (429) -> Gemini BYOK with `Model::Balanced`...
         let failover_resp = ai::prompt("Hi failover")
             .provider(Anthropic::with_api_key("key-primary").base_url("https://byok-anthropic.test/v1"))
             .fallback(Gemini::with_api_key("key-fallback-gem").base_url("https://byok-gemini.test/v1beta"))
-            .model("claude-sonnet-4-5")
+            .model(Model::Balanced)
             .await
             .unwrap();
         assert_eq!(failover_resp.provider, "gemini");
@@ -1650,9 +1650,42 @@ async fn runtime_byok_providers_failover_custom_instances_and_fakes() {
         assert_eq!(sent[6].0.header("x-goog-api-key"), Some("key-agent-loop"));
         assert_eq!(sent[7].0.header("x-goog-api-key"), Some("key-agent-loop"));
 
-        // Verify the Gemini failover request used Gemini's default model, not Anthropic's model ID...
+        // Verify `Model::Balanced` resolved to each provider's balanced/default model across failover...
+        let ant_failover_body: Value = serde_json::from_slice(sent[4].0.body()).unwrap();
+        assert_eq!(ant_failover_body["model"], "claude-sonnet-5-5");
         let gem_failover_body: Value = serde_json::from_slice(sent[5].0.body()).unwrap();
         assert_eq!(gem_failover_body["model"], "gemini-4-hydrogen");
+
+        assert_eq!(
+            ProviderConfig::from(OpenAi::default())
+                .resolve_model(Some(&Model::Balanced))
+                .as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(
+            ProviderConfig::from(OpenAi::default())
+                .resolve_model(Some(&Model::Cheapest))
+                .as_deref(),
+            Some("gpt-6-luna")
+        );
+        assert_eq!(
+            ProviderConfig::from(OpenAi::default())
+                .resolve_model(Some(&Model::Smartest))
+                .as_deref(),
+            Some("gpt-6.2-astra")
+        );
+        assert_eq!(
+            ProviderConfig::from(Gemini::default())
+                .resolve_model(Some(&Model::Cheapest))
+                .as_deref(),
+            Some("gemini-3.5-flash-lite")
+        );
+        assert_eq!(
+            ProviderConfig::from(LaravelCloud::default())
+                .resolve_model(Some(&Model::Balanced))
+                .as_deref(),
+            Some("anthropic/claude-sonnet-5-5")
+        );
 
         drop(http_fake);
 
