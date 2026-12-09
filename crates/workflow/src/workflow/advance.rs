@@ -66,6 +66,14 @@ pub enum Advanced {
 ///
 /// Returns an error if loading, claiming, executing, or persisting the workflow run fails.
 pub async fn advance(id: RunId, replacements: HashMap<String, String>) -> Result<Advanced> {
+    advance_run(id, None, replacements).await
+}
+
+async fn advance_run(
+    id: RunId,
+    scheduled_for: Option<Timestamp>,
+    replacements: HashMap<String, String>,
+) -> Result<Advanced> {
     let context = Context::expect("a workflow advance");
     let store = Manager::of(context.services()).store()?;
     let (record, entries, lease) = match store.claim(id, LEASE).await? {
@@ -88,7 +96,14 @@ pub async fn advance(id: RunId, replacements: HashMap<String, String>) -> Result
         otel.status_code = tracing::field::Empty,
     );
     let advanced = advancing
-        .scope(advance_claimed(store, record, entries, lease, replacements))
+        .scope(advance_claimed(
+            store,
+            record,
+            entries,
+            lease,
+            scheduled_for,
+            replacements,
+        ))
         .instrument(span.clone())
         .await;
     if let Err(error) | Ok(Advanced::Failed(error)) = &advanced {
@@ -103,6 +118,7 @@ async fn advance_claimed(
     record: RunRecord,
     entries: Vec<super::store::Entry>,
     lease: Lease,
+    scheduled_for: Option<Timestamp>,
     replacements: HashMap<String, String>,
 ) -> Result<Advanced> {
     let id = record.id;
@@ -175,8 +191,9 @@ async fn advance_claimed(
             if !store.release(id, &lease, Outcome::Waiting { wake_at }, now).await? {
                 return Ok(Advanced::Lost);
             }
-            // A wake-up is already queued when an earlier advance suspended until the same time...
-            let queued = record.wake_at == wake_at && record.wake_at.is_some_and(|previous| previous > now);
+            // Skip queueing when an earlier wake-up is still pending, unless this job is that wake-up arriving early...
+            let queued = record.wake_at == wake_at
+                && wake_at.is_some_and(|wake_at| wake_at > now && scheduled_for.is_none_or(|at| at < wake_at));
 
             Ok(Advanced::Waiting {
                 wake_at,
@@ -345,13 +362,24 @@ pub(super) async fn schedule(
     queue: &str,
     at: Option<Timestamp>,
 ) -> Result<()> {
+    enqueue(id, workflow, connection, queue, at, at).await
+}
+
+async fn enqueue(
+    id: RunId,
+    workflow: &str,
+    connection: &str,
+    queue: &str,
+    at: Option<Timestamp>,
+    wake_at: Option<Timestamp>,
+) -> Result<()> {
     let context = Context::expect("a workflow wake-up");
     let due = at.filter(|at| *at > now());
     if due.is_some() && QueueManager::of(context.services()).runs_inline(connection)? {
         return Ok(());
     }
 
-    let mut dispatch = crate::queue::dispatch(Advance { run_id: id })
+    let mut dispatch = crate::queue::dispatch(Advance { run_id: id, wake_at })
         .on_connection(connection)
         .on_queue(queue)
         .display_name(format!("workflow {}", crate::console::theme::type_label(workflow)));
@@ -392,6 +420,8 @@ fn decode_context(context: &str) -> (Map<String, Value>, Map<String, Value>) {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Advance {
     pub(super) run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) wake_at: Option<Timestamp>,
 }
 
 crate::queue::__queueable::serde_queueable!(Advance);
@@ -409,7 +439,7 @@ impl Job for Advance {
     }
 
     async fn handle(self, attempt: &Attempt) -> Result<()> {
-        match advance(self.run_id, HashMap::new()).await? {
+        match advance_run(self.run_id, self.wake_at, HashMap::new()).await? {
             Advanced::Waiting {
                 wake_at,
                 schedule: true,
@@ -424,7 +454,15 @@ impl Job for Advance {
                 };
                 let at = Timestamp::try_from(crate::clock::system_now() + HELD_RETRY).ok();
 
-                schedule(self.run_id, &run.workflow, &run.connection, &run.queue, at).await
+                enqueue(
+                    self.run_id,
+                    &run.workflow,
+                    &run.connection,
+                    &run.queue,
+                    at,
+                    self.wake_at,
+                )
+                .await
             }
             // The run reported its failure, and `workflow:retry` retries it, so the queue mustn't...
             Advanced::Failed(error) => {

@@ -1695,12 +1695,214 @@ mod database {
         events.assert_dispatched_times::<super::RunCompleted>(1);
     }
 
+    #[derive(laravel::queue::Queueable)]
+    struct SleepOnce;
+
+    #[workflow::workflow]
+    impl SleepOnce {
+        async fn handle(self, run: &super::Run) -> laravel::Result<()> {
+            run.sleep(1.hours()).await
+        }
+    }
+
+    #[derive(laravel::queue::Queueable)]
+    struct WaitThenSleep {
+        token: String,
+    }
+
+    #[workflow::workflow]
+    impl WaitThenSleep {
+        async fn handle(self, run: &super::Run) -> laravel::Result<()> {
+            let _ = run.wait_for::<String>(&self.token).timeout(1.hours()).await?;
+            run.sleep(2.hours()).named("later").await
+        }
+    }
+
+    const EARLY_WAKEUP_JOBS_TABLE: &str = "workflow_early_wakeup_jobs";
+
+    async fn queued_application(url: String) -> Application {
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("WORKFLOW_STORE", "database")
+            .with_config(move |config, _| {
+                config.database.default = "primary".into();
+                config
+                    .database
+                    .connections
+                    .insert("primary".into(), DatabaseConnection::new(url));
+                config
+                    .queue
+                    .add_connection("database", DatabaseQueue::new().table(EARLY_WAKEUP_JOBS_TABLE));
+                config.queue.default = "database".into();
+            })
+            .with_services(|services| {
+                services.instance(Records::default());
+            })
+            .create();
+        app.scope(async || {
+            let connection = db::default_connection()?;
+            migrate(&connection).await?;
+            connection.schema().drop_if_exists(EARLY_WAKEUP_JOBS_TABLE).await?;
+            connection
+                .schema()
+                .create(EARLY_WAKEUP_JOBS_TABLE, |table| {
+                    table.id();
+                    table.string("queue");
+                    table.long_text("payload");
+                    table.integer("attempts").default(0);
+                    table.timestamp("reserved_at").nullable();
+                    table.timestamp("available_at");
+                    table.timestamp("created_at");
+                })
+                .await
+        })
+        .await
+        .unwrap();
+
+        app
+    }
+
+    async fn job_count(app: &Application) -> u64 {
+        app.scope(async || db::table(EARLY_WAKEUP_JOBS_TABLE).count().await)
+            .await
+            .unwrap()
+    }
+
+    async fn early_wake_up_reschedules_instead_of_hanging(app: Application) {
+        let base = laravel::time::Timestamp::new(1_796_644_800, 800_123_456).unwrap();
+
+        // Early delivery with sub-microsecond truncation reschedules instead of hanging...
+        app.travel_to(base);
+        let id = app.scope(async || SleepOnce.start().await).await.unwrap();
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        let info = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
+        assert_eq!(info.status(), workflow::Status::Waiting);
+        assert_eq!(job_count(&app).await, 1);
+
+        let wake_at = info.wake_at().unwrap();
+        let early = wake_at.checked_sub(std::time::Duration::from_millis(500)).unwrap();
+        app.scope(async || {
+            db::table(EARLY_WAKEUP_JOBS_TABLE)
+                .update(db::values! { available_at: early })
+                .await
+        })
+        .await
+        .unwrap();
+        app.travel_to(early);
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        let info = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
+        assert_eq!(info.status(), workflow::Status::Waiting);
+        assert_eq!(job_count(&app).await, 1);
+
+        app.travel_to(wake_at);
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        let info = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
+        assert_eq!(info.status(), workflow::Status::Completed);
+        assert_eq!(job_count(&app).await, 0);
+
+        // A stale earlier wake-up does not duplicate the current wake-up...
+        app.travel_to(base);
+        let token = format!("early-wakeup.{}", laravel::str::uuid7());
+        let id = app
+            .scope(async || WaitThenSleep { token: token.clone() }.start().await)
+            .await
+            .unwrap();
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        assert_eq!(job_count(&app).await, 1);
+
+        app.travel_to(base.checked_add(std::time::Duration::from_secs(60)).unwrap());
+        let resumed = app.scope(async || workflow::resume(&token, "ok").await).await.unwrap();
+        assert_eq!(resumed, workflow::Resumed::Delivered);
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        assert_eq!(job_count(&app).await, 2);
+
+        app.travel_to(base.checked_add(std::time::Duration::from_secs(3600)).unwrap());
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        let info = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
+        assert_eq!(info.status(), workflow::Status::Waiting);
+        assert_eq!(job_count(&app).await, 1);
+
+        app.travel_to(base.checked_add(std::time::Duration::from_secs(2 * 3600 + 60)).unwrap());
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        let info = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
+        assert_eq!(info.status(), workflow::Status::Completed);
+        assert_eq!(job_count(&app).await, 0);
+
+        // Held retry preserves wake_at when an early wake-up hits an active lease...
+        app.travel_to(base);
+        let id = app.scope(async || SleepOnce.start().await).await.unwrap();
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        let info = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
+        let wake_at = info.wake_at().unwrap();
+
+        let leased_until = laravel::time::Timestamp::now()
+            .checked_add(std::time::Duration::from_secs(3600))
+            .unwrap();
+        app.scope(async || {
+            db::table("workflow_runs")
+                .filter(db::col("id").eq(id.to_string()))
+                .update(db::values! {
+                    status: "running",
+                    leased_until: leased_until,
+                    lease_token: "other",
+                })
+                .await
+        })
+        .await
+        .unwrap();
+
+        let early = wake_at.checked_sub(std::time::Duration::from_secs(20)).unwrap();
+        app.scope(async || {
+            db::table(EARLY_WAKEUP_JOBS_TABLE)
+                .update(db::values! { available_at: early })
+                .await
+        })
+        .await
+        .unwrap();
+        app.travel_to(early);
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+
+        app.scope(async || {
+            db::table("workflow_runs")
+                .filter(db::col("id").eq(id.to_string()))
+                .update(db::values! {
+                    status: "waiting",
+                    leased_until: None::<laravel::time::Timestamp>,
+                    lease_token: None::<String>,
+                })
+                .await
+        })
+        .await
+        .unwrap();
+
+        app.travel_to(early.checked_add(std::time::Duration::from_secs(10)).unwrap());
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        let info = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
+        assert_eq!(info.status(), workflow::Status::Waiting);
+        assert_eq!(job_count(&app).await, 1);
+
+        app.travel_to(wake_at);
+        app.command("queue:work --stop-when-empty").await.assert_successful();
+        let info = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
+        assert_eq!(info.status(), workflow::Status::Completed);
+        assert_eq!(job_count(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_early_wake_up_reschedules_instead_of_hanging_the_run() {
+        let directory = crate::support::TempDir::new("workflows-early-wakeup");
+        let url = format!("sqlite://{}?mode=rwc", directory.join("workflows.sqlite").display());
+
+        early_wake_up_reschedules_instead_of_hanging(queued_application(url).await).await;
+    }
+
     #[tokio::test]
     #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
     async fn postgres_keeps_runs() {
         let url = std::env::var("LARAVEL_TEST_POSTGRES_URL").unwrap();
 
-        the_database_store_keeps_runs(application(url).await).await;
+        the_database_store_keeps_runs(application(url.clone()).await).await;
+        early_wake_up_reschedules_instead_of_hanging(queued_application(url).await).await;
     }
 
     #[tokio::test]
@@ -1708,6 +1910,7 @@ mod database {
     async fn mysql_keeps_runs() {
         let url = std::env::var("LARAVEL_TEST_MYSQL_URL").unwrap();
 
-        the_database_store_keeps_runs(application(url).await).await;
+        the_database_store_keeps_runs(application(url.clone()).await).await;
+        early_wake_up_reschedules_instead_of_hanging(queued_application(url).await).await;
     }
 }

@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_sqs::Client;
 use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
@@ -28,7 +28,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::driver::{ReserveUntil, is_stopped, stopped};
-use super::payload::unix_now;
 use super::{Driver, LEASE, QueueSizes, Reservation, ReservedJob};
 use crate::cache::Repository;
 use crate::config::queue::{SqsOverflow, SqsQueue};
@@ -209,11 +208,9 @@ impl Sqs {
                 "the SQS FIFO queue `{url}` can't delay jobs, since a delayed job would hold up every job behind it in its group; dispatch delayed jobs to a standard queue"
             )));
         }
-        envelope.available_at = if seconds > MAX_DELAY {
-            unix_now().saturating_add(seconds)
-        } else {
-            0
-        };
+        if seconds > MAX_DELAY && envelope.available_at == 0 {
+            envelope.available_at = available_at(crate::clock::system_now(), delay);
+        }
         let group = match &envelope.group {
             Some(group) => Some(group.clone()),
             None => fifo.then(|| url.rsplit('/').next().unwrap_or(url).to_owned()),
@@ -294,9 +291,7 @@ impl Sqs {
 
     pub(crate) async fn open(&self, body: String, received: u32) -> Result<Opened> {
         let envelope = Envelope::read(body);
-        let now = unix_now();
-        if envelope.available_at > now {
-            let wait = Duration::from_secs(envelope.available_at.saturating_sub(now).cast_unsigned());
+        if let Some(wait) = remaining_wait(crate::clock::system_now(), envelope.available_at) {
             return Ok(Opened::Early { envelope, wait });
         }
 
@@ -665,6 +660,24 @@ fn seconds(delay: Duration) -> i64 {
     i64::try_from(seconds).unwrap_or(i64::MAX)
 }
 
+fn available_at(now: SystemTime, delay: Duration) -> i64 {
+    let Some(due) = now.checked_add(delay) else {
+        return i64::MAX;
+    };
+
+    seconds(due.duration_since(UNIX_EPOCH).unwrap_or_default())
+}
+
+fn remaining_wait(now: SystemTime, available: i64) -> Option<Duration> {
+    if available <= 0 {
+        return None;
+    }
+    let due = UNIX_EPOCH.checked_add(Duration::from_secs(available.cast_unsigned()))?;
+    let wait = due.duration_since(now).ok()?;
+
+    (!wait.is_zero()).then_some(wait)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +703,65 @@ mod tests {
         assert_eq!(body, r#"{"payload":"{\"job\":\"app::Job\"}"}"#);
         assert_eq!(Envelope::read(body), envelope);
         assert_eq!(Envelope::read(r#"{"job":"app::Job"}"#.into()), envelope);
+    }
+
+    #[tokio::test]
+    async fn multi_hop_delays_round_up_and_preserve_available_at() {
+        let base = 1_796_644_800u64;
+        assert_eq!(
+            available_at(
+                UNIX_EPOCH + Duration::new(base, 805_000_000),
+                Duration::from_millis(15 * 60 * 1000 + 59_995)
+            ),
+            (base + 961).cast_signed()
+        );
+        assert_eq!(
+            available_at(
+                UNIX_EPOCH + Duration::new(base, 200_000_000),
+                Duration::from_millis(15 * 60 * 1000 + 59_800)
+            ),
+            (base + 960).cast_signed()
+        );
+
+        let target = (base + 961).cast_signed();
+        for (now, available, want, want_secs) in [
+            (
+                UNIX_EPOCH + Duration::new(base + 902, 150_000_000),
+                target,
+                Some(Duration::from_millis(58_850)),
+                59,
+            ),
+            (
+                UNIX_EPOCH + Duration::new(base + 960, 900_000_000),
+                target,
+                Some(Duration::from_millis(100)),
+                1,
+            ),
+            (UNIX_EPOCH + Duration::new(base + 961, 0), target, None, 0),
+            (UNIX_EPOCH + Duration::new(base + 960, 0), 0, None, 0),
+        ] {
+            let got = remaining_wait(now, available);
+            assert_eq!(got, want);
+            assert_eq!(seconds(got.unwrap_or_default()), want_secs);
+        }
+
+        crate::tls::install_crypto_provider();
+        let sqs = Sqs::connect(
+            &crate::config::queue::SqsQueue::new()
+                .region("us-east-1")
+                .credentials("k", "s"),
+        )
+        .await;
+        for (delay, want_secs) in [(Duration::from_secs(25 * 60), 900), (Duration::from_millis(58_850), 59)] {
+            let mut envelope = Envelope::new("{}".into());
+            envelope.available_at = target;
+            let message = sqs
+                .message("https://sqs.test/1/emails", envelope, delay, None)
+                .await
+                .unwrap();
+
+            assert_eq!(message.delay_seconds, Some(want_secs));
+            assert_eq!(Envelope::read(message.body).available_at, target);
+        }
     }
 }
