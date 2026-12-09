@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::future::join_all;
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
@@ -29,10 +29,32 @@ const CHECKOUT_SAVEPOINT: &str = "SAVEPOINT laravel_checkout";
 const CHECKOUT_RELEASE: &str = "RELEASE SAVEPOINT laravel_checkout";
 const CHECKOUT_ROLLBACK: &str = "ROLLBACK TO SAVEPOINT laravel_checkout; RELEASE SAVEPOINT laravel_checkout";
 
+/// A point in time on both clocks so suspend and checkpoint restores that pause `Instant` still count.
+#[derive(Clone, Copy)]
+struct Moment {
+    monotonic: Instant,
+    system: SystemTime,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            system: SystemTime::now(),
+        }
+    }
+
+    fn elapsed(self, now: Self) -> Duration {
+        let monotonic = now.monotonic.saturating_duration_since(self.monotonic);
+        let system = now.system.duration_since(self.system).unwrap_or_default();
+        monotonic.max(system)
+    }
+}
+
 struct IdleConn {
     conn: DriverConn,
-    created_at: Instant,
-    idle_since: Instant,
+    created_at: Moment,
+    idle_since: Moment,
     needs_checkout_reset: bool,
     pending_rollback_to: Option<usize>,
 }
@@ -124,14 +146,14 @@ impl Pool {
         state.closed && state.idle.is_empty() && state.checked_out == 0 && state.in_flight_closes == 0
     }
 
-    fn is_expired(&self, entry: &IdleConn, now: Instant) -> bool {
+    fn is_expired(&self, entry: &IdleConn, now: Moment) -> bool {
         !self.test_pinned
             && (self
                 .idle_timeout
-                .is_some_and(|limit| now.saturating_duration_since(entry.idle_since) >= limit)
+                .is_some_and(|limit| entry.idle_since.elapsed(now) >= limit)
                 || self
                     .max_lifetime
-                    .is_some_and(|limit| now.saturating_duration_since(entry.created_at) >= limit))
+                    .is_some_and(|limit| entry.created_at.elapsed(now) >= limit))
     }
 
     fn finish_closes(&self, count: usize) {
@@ -202,7 +224,7 @@ impl Pool {
     }
 
     fn sweep_expired(&self) -> Vec<DriverConn> {
-        let now = Instant::now();
+        let now = Moment::now();
         let mut state = self.state();
         if state.closed {
             return state.idle.drain(..).map(|e| e.conn).collect();
@@ -231,23 +253,31 @@ impl Pool {
             .map_err(|_| DatabaseError::PoolClosed)?;
 
         loop {
-            let popped = {
+            let now = Moment::now();
+            let (popped, stale) = {
                 let mut state = self.state();
                 if state.closed {
                     return Err(DatabaseError::PoolClosed);
                 }
-                state.idle.pop()
+                let mut stale = Vec::new();
+                let popped = loop {
+                    let Some(entry) = state.idle.pop() else {
+                        break None;
+                    };
+                    if entry.conn.is_closed() || self.is_expired(&entry, now) {
+                        stale.push(entry.conn);
+                        continue;
+                    }
+                    break Some(entry);
+                };
+                state.in_flight_closes += stale.len();
+                (popped, stale)
             };
+            self.spawn_close(stale);
 
             let Some(mut entry) = popped else {
                 break;
             };
-
-            let now = Instant::now();
-            if entry.conn.is_closed() || self.is_expired(&entry, now) {
-                entry.conn.close().await;
-                continue;
-            }
 
             if self.pg_checkout_savepoint && entry.needs_checkout_reset {
                 if entry.conn.execute_simple(CHECKOUT_RELEASE).await.is_err() {
@@ -272,9 +302,7 @@ impl Pool {
                 }
             }
 
-            if !self.test_pinned
-                && now.saturating_duration_since(entry.idle_since) > PING_IDLE_AFTER
-                && entry.conn.ping().await.is_err()
+            if !self.test_pinned && entry.idle_since.elapsed(now) > PING_IDLE_AFTER && entry.conn.ping().await.is_err()
             {
                 entry.conn.close().await;
                 continue;
@@ -308,10 +336,10 @@ impl Pool {
             return Err(DatabaseError::PoolClosed);
         }
 
-        Ok(self.checkout(conn, Instant::now(), permit))
+        Ok(self.checkout(conn, Moment::now(), permit))
     }
 
-    fn checkout(self: &Arc<Self>, conn: DriverConn, created_at: Instant, permit: OwnedSemaphorePermit) -> Lease {
+    fn checkout(self: &Arc<Self>, conn: DriverConn, created_at: Moment, permit: OwnedSemaphorePermit) -> Lease {
         self.state().checked_out += 1;
         Lease {
             conn: Some(Box::new(conn)),
@@ -362,7 +390,7 @@ pub(crate) struct Lease {
     conn: Option<Box<DriverConn>>,
     pool: Arc<Pool>,
     _permit: OwnedSemaphorePermit,
-    created_at: Instant,
+    created_at: Moment,
     clean: AtomicBool,
     close_on_drop: bool,
     base_tx_depth: usize,
@@ -464,7 +492,7 @@ impl Drop for Lease {
                 state.idle.push(IdleConn {
                     conn,
                     created_at: self.created_at,
-                    idle_since: Instant::now(),
+                    idle_since: Moment::now(),
                     needs_checkout_reset: self.pool.pg_checkout_savepoint,
                     pending_rollback_to: self.pending_rollback_to,
                 });
@@ -828,4 +856,25 @@ fn random_index(count: usize) -> Result<usize> {
     let mut bytes = [0; size_of::<usize>()];
     getrandom::fill(&mut bytes).map_err(|_| crate::error::fail("couldn't randomize database hosts"))?;
     Ok(usize::from_ne_bytes(bytes) % count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moment_elapsed_counts_suspended_time_and_ignores_backward_clock_steps() {
+        let now = Moment::now();
+        let before_suspend = Moment {
+            monotonic: now.monotonic,
+            system: now.system - Duration::from_mins(5),
+        };
+        assert_eq!(before_suspend.elapsed(now), Duration::from_mins(5));
+
+        let after_step_back = Moment {
+            monotonic: now.monotonic + Duration::from_mins(2),
+            system: now.system - Duration::from_hours(1),
+        };
+        assert_eq!(now.elapsed(after_step_back), Duration::from_mins(2));
+    }
 }
