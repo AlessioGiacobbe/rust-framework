@@ -714,8 +714,8 @@ impl Default for LaravelCloud {
             version: "2023-06-01".to_owned(),
             anthropic_beta: None,
             headers: BTreeMap::new(),
-            default_model: "anthropic/claude-sonnet-5-5".to_owned(),
-            cheapest_model: "anthropic/claude-haiku-5-5".to_owned(),
+            default_model: "anthropic/claude-sonnet-5".to_owned(),
+            cheapest_model: "anthropic/claude-haiku-4-5".to_owned(),
             smartest_model: "anthropic/claude-opus-5-5".to_owned(),
         }
     }

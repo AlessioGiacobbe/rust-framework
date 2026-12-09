@@ -243,6 +243,11 @@ pub enum StepEvent {
         /// Event payload.
         data: Value,
     },
+    /// Cumulative token usage reported by the provider so far during this step.
+    ///
+    /// Preserved on [`StepFailed`](super::events::StepFailed) if the stream fails before
+    /// [`StepEvent::Finish`].
+    Usage(Usage),
     /// Terminal summary of the step once the provider finishes streaming.
     Finish(StepResponse),
 }

@@ -824,10 +824,35 @@ fn into_ag_ui_sse<T: Serialize + Clone + Send + 'static>(mut stream: Stream<T>) 
                 ))
                 .await?;
             }
-            sse.send(SseEvent::message(
-                json!({ "type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id }).to_string(),
-            ))
-            .await?;
+            let mut run_finished = serde_json::Map::new();
+            run_finished.insert("type".into(), json!("RUN_FINISHED"));
+            run_finished.insert("threadId".into(), json!(thread_id));
+            run_finished.insert("runId".into(), json!(run_id));
+            if let Some(response) = &final_response {
+                let mut usage_entry = serde_json::Map::new();
+                if !response.provider.is_empty() {
+                    usage_entry.insert("provider".into(), json!(response.provider));
+                }
+                if !response.model.is_empty() {
+                    usage_entry.insert("model".into(), json!(response.model));
+                }
+                usage_entry.insert("inputTokens".into(), json!(response.usage.input_tokens));
+                usage_entry.insert("outputTokens".into(), json!(response.usage.output_tokens));
+                usage_entry.insert("totalTokens".into(), json!(response.usage.total_tokens()));
+                if let Some(reasoning) = response.usage.reasoning_tokens {
+                    usage_entry.insert("reasoningTokens".into(), json!(reasoning));
+                }
+                if let Some(cached) = response.usage.cache_read_input_tokens {
+                    usage_entry.insert("cachedInputTokens".into(), json!(cached));
+                }
+                run_finished.insert("usage".into(), Value::Array(vec![Value::Object(usage_entry)]));
+                run_finished.insert(
+                    "metadata".into(),
+                    json!({ "finishReason": ag_ui_finish_reason(response.finish_reason) }),
+                );
+            }
+            sse.send(SseEvent::message(Value::Object(run_finished).to_string()))
+                .await?;
         }
 
         if let (Some(hook), Some(response)) = (on_finish, final_response) {
@@ -836,4 +861,17 @@ fn into_ag_ui_sse<T: Serialize + Clone + Send + 'static>(mut stream: Stream<T>) 
         Ok(())
     })
     .without_end_event()
+}
+
+fn ag_ui_finish_reason(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop => "stop",
+        FinishReason::ToolCalls => "tool_calls",
+        FinishReason::Length => "length",
+        FinishReason::ContentFilter => "content_filter",
+        FinishReason::Continue => "continue",
+        FinishReason::Cancelled => "cancelled",
+        FinishReason::Error => "error",
+        FinishReason::Unknown => "unknown",
+    }
 }

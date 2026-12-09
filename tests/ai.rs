@@ -885,6 +885,253 @@ async fn anthropic_sse_error_events_preserve_typed_errors_status_and_code() {
 }
 
 #[tokio::test]
+async fn token_usage_reporting_matches_provider_and_protocol_contracts() {
+    use laravel::ai::events::StepFailed;
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(|config, _| {
+            config.set(Ai::default());
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/agui-usage", async || {
+                    ai::prompt("Tell me")
+                        .provider(Anthropic::with_api_key("sk-ant-test").base_url("https://usage.anthropic.test/v1"))
+                        .stream()
+                        .ag_ui()
+                });
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Anthropic non-streaming: exclusive cache buckets + thinking_tokens...
+        let anthropic_json = json!({
+            "id": "msg_u1",
+            "model": "claude-sonnet-5-5",
+            "content": [{ "type": "text", "text": "Hello" }],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 25,
+                "output_tokens": 15,
+                "cache_creation_input_tokens": 5,
+                "cache_read_input_tokens": 3,
+                "output_tokens_details": { "thinking_tokens": 9 }
+            }
+        });
+
+        // 2a. Anthropic SSE: message_delta repeats input_tokens without repeating cache fields + adds thinking_tokens...
+        let anthropic_sse_partial_delta = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_u2\",\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":42,\"output_tokens\":0,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":50}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":42,\"output_tokens\":10,\"output_tokens_details\":{\"thinking_tokens\":6}}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        // 2b. Anthropic SSE: message_delta overrides all cumulative counts...
+        let anthropic_sse_cumulative_delta = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_u3\",\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":2679,\"output_tokens\":3,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":10682,\"output_tokens\":510,\"cache_creation_input_tokens\":25,\"cache_read_input_tokens\":75}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        // 2c. Anthropic SSE errors: one after message_start (keeps usage), one before (none)...
+        let anthropic_sse_err_with_usage = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_u4\",\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0,\"cache_read_input_tokens\":5}}}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Server overloaded\"}}\n\n",
+        );
+        let anthropic_sse_err_no_usage = concat!(
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Server overloaded\"}}\n\n",
+        );
+        let anthropic_sse_agui_length = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_u5\",\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Truncated\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":5,\"output_tokens_details\":{\"thinking_tokens\":2}}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        // 3. OpenAI Responses: cache_write_tokens + response.failed with/without usage...
+        let openai_sse_cache_write = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_u1\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"Hello\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_u1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":8817,\"output_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":8814},\"output_tokens_details\":{\"reasoning_tokens\":12}}}}\n\n",
+        );
+        let openai_sse_failed_with_usage = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_u2\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_u2\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"Boom\"},\"usage\":{\"input_tokens\":42,\"output_tokens\":7,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n",
+        );
+        let openai_sse_failed_null_usage = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_u3\",\"model\":\"gpt-6.2-sol\"}}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_u3\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"Boom\"},\"usage\":null}}\n\n",
+        );
+
+        // 4. OpenAI-compatible: prompt_tokens_details.cache_write_tokens...
+        let compat_json = json!({
+            "id": "chatcmpl-u1",
+            "model": "custom-model",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Hi" },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "prompt_tokens_details": { "cached_tokens": 10, "cache_write_tokens": 40 },
+                "completion_tokens_details": { "reasoning_tokens": 8 }
+            }
+        });
+
+        let _http_fake = client::fake()
+            .with(
+                "https://usage.anthropic.test/v1/messages",
+                client::sequence()
+                    .push(client::response().json(&anthropic_json))
+                    .push(client::response().body(anthropic_sse_partial_delta))
+                    .push(client::response().body(anthropic_sse_cumulative_delta))
+                    .push(client::response().body(anthropic_sse_err_with_usage))
+                    .push(client::response().body(anthropic_sse_err_no_usage))
+                    .push(client::response().body(anthropic_sse_agui_length)),
+            )
+            .with(
+                "https://usage.openai.test/v1/responses",
+                client::sequence()
+                    .push(client::response().body(openai_sse_cache_write))
+                    .push(client::response().body(openai_sse_failed_with_usage))
+                    .push(client::response().body(openai_sse_failed_null_usage)),
+            )
+            .with(
+                "https://usage.compat.test/v1/chat/completions",
+                client::response().json(&compat_json),
+            )
+            .prevent_stray_requests();
+
+        let ant = || Anthropic::with_api_key("sk-ant-test").base_url("https://usage.anthropic.test/v1");
+        let oai = || OpenAi::with_api_key("sk-oai-test").base_url("https://usage.openai.test/v1");
+        let compat = OpenAiCompatible::new("https://usage.compat.test/v1").default_model("custom-model");
+
+        let r1 = ai::prompt("Hi").provider(ant()).await.unwrap();
+        assert_eq!(r1.usage.input_tokens, 33);
+        assert_eq!(r1.usage.uncached_input_tokens(), 25);
+        assert_eq!(r1.usage.output_tokens, 15);
+        assert_eq!(r1.usage.cache_write_input_tokens, Some(5));
+        assert_eq!(r1.usage.cache_read_input_tokens, Some(3));
+        assert_eq!(r1.usage.reasoning_tokens, Some(9));
+
+        let r2 = ai::prompt("Hi").provider(ant()).stream().finish().await.unwrap();
+        assert_eq!(r2.usage.input_tokens, 192);
+        assert_eq!(r2.usage.uncached_input_tokens(), 42);
+        assert_eq!(r2.usage.output_tokens, 10);
+        assert_eq!(r2.usage.cache_write_input_tokens, Some(100));
+        assert_eq!(r2.usage.cache_read_input_tokens, Some(50));
+        assert_eq!(r2.usage.reasoning_tokens, Some(6));
+
+        let r3 = ai::prompt("Hi").provider(ant()).stream().finish().await.unwrap();
+        assert_eq!(r3.usage.input_tokens, 10782);
+        assert_eq!(r3.usage.output_tokens, 510);
+        assert_eq!(r3.usage.cache_write_input_tokens, Some(25));
+        assert_eq!(r3.usage.cache_read_input_tokens, Some(75));
+
+        let events = laravel::event::fake();
+        let _ = ai::prompt("Hi").provider(ant()).stream().finish().await.unwrap_err();
+        let _ = ai::prompt("Hi").provider(ant()).stream().finish().await.unwrap_err();
+
+        let o1 = ai::prompt("Hi").provider(oai()).stream().finish().await.unwrap();
+        assert_eq!(o1.usage.input_tokens, 8817);
+        assert_eq!(o1.usage.uncached_input_tokens(), 3);
+        assert_eq!(o1.usage.output_tokens, 120);
+        assert_eq!(o1.usage.cache_read_input_tokens, Some(0));
+        assert_eq!(o1.usage.cache_write_input_tokens, Some(8814));
+        assert_eq!(o1.usage.reasoning_tokens, Some(12));
+
+        let _ = ai::prompt("Hi").provider(oai()).stream().finish().await.unwrap_err();
+        let _ = ai::prompt("Hi").provider(oai()).stream().finish().await.unwrap_err();
+
+        let failed = events.dispatched::<StepFailed>();
+        assert_eq!(failed.len(), 4);
+        assert_eq!(
+            failed[0].usage,
+            Some(Usage {
+                input_tokens: 15,
+                output_tokens: 0,
+                cache_read_input_tokens: Some(5),
+                cache_write_input_tokens: None,
+                reasoning_tokens: None,
+            })
+        );
+        assert_eq!(failed[1].usage, None);
+        assert_eq!(
+            failed[2].usage,
+            Some(Usage {
+                input_tokens: 42,
+                output_tokens: 7,
+                cache_read_input_tokens: Some(0),
+                cache_write_input_tokens: None,
+                reasoning_tokens: Some(0),
+            })
+        );
+        assert_eq!(failed[3].usage, None);
+
+        let c1 = ai::prompt("Hi").provider(compat).await.unwrap();
+        assert_eq!(c1.usage.input_tokens, 100);
+        assert_eq!(c1.usage.uncached_input_tokens(), 50);
+        assert_eq!(c1.usage.output_tokens, 50);
+        assert_eq!(c1.usage.cache_read_input_tokens, Some(10));
+        assert_eq!(c1.usage.cache_write_input_tokens, Some(40));
+        assert_eq!(c1.usage.reasoning_tokens, Some(8));
+
+        // 5. AG-UI RUN_FINISHED carries combined usage and finishReason metadata...
+        let agui_res = app.get("/agui-usage").await;
+        agui_res.assert_ok();
+        let agui_body = agui_res.text();
+        let finished_frame = agui_body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("RUN_FINISHED"))
+            .expect("RUN_FINISHED frame");
+        assert_eq!(finished_frame["usage"][0]["provider"], json!("anthropic"));
+        assert_eq!(finished_frame["usage"][0]["model"], json!("claude-sonnet-5-5"));
+        assert_eq!(finished_frame["usage"][0]["inputTokens"], json!(10));
+        assert_eq!(finished_frame["usage"][0]["outputTokens"], json!(5));
+        assert_eq!(finished_frame["usage"][0]["totalTokens"], json!(15));
+        assert_eq!(finished_frame["usage"][0]["reasoningTokens"], json!(2));
+        assert!(finished_frame["usage"][0].get("cachedInputTokens").is_none());
+        assert_eq!(finished_frame["metadata"]["finishReason"], json!("length"));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn openai_responses_wire_adapter_and_provider_failover() {
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -1684,7 +1931,7 @@ async fn runtime_byok_providers_failover_custom_instances_and_fakes() {
             ProviderConfig::from(LaravelCloud::default())
                 .resolve_model(Some(&Model::Balanced))
                 .as_deref(),
-            Some("anthropic/claude-sonnet-5-5")
+            Some("anthropic/claude-sonnet-5")
         );
 
         drop(http_fake);
@@ -2760,6 +3007,352 @@ async fn anthropic_gauntlet_live() {
             .expect("image attachment");
         println!("[10-image-attachment] out={:?}", r10.output);
         assert!(r10.output.to_ascii_lowercase().contains("seen"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live GEMINI_API_KEY"]
+async fn gemini_gauntlet_live() {
+    let api_key = std::env::var("GEMINI_API_KEY").expect("GEMINI_API_KEY must be set");
+    let byok_key = api_key.clone();
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(move |config, _| {
+            let mut ai_cfg = Ai {
+                default: "gemini".into(),
+                ..Default::default()
+            };
+            ai_cfg.add_provider("gemini", Gemini::with_api_key(api_key));
+            config.set(ai_cfg);
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Plain text generation on default `Model::Cheapest` (`gemini-3.5-flash-lite`) and `Model::Balanced` (`gemini-4-hydrogen`)...
+        let cheap = ai::prompt("Reply with the single word: pong")
+            .model(Model::Cheapest)
+            .await
+            .expect("gemini cheapest plain");
+        println!(
+            "[1a-cheapest] model={} out={:?} usage={:?}",
+            cheap.model, cheap.output, cheap.usage
+        );
+        assert!(cheap.output.to_ascii_lowercase().contains("pong"));
+        assert!(cheap.usage.input_tokens > 0 && cheap.usage.output_tokens > 0);
+
+        let balanced = ai::prompt("Reply with the single word: balanced")
+            .model(Model::Balanced)
+            .await
+            .expect("gemini balanced plain");
+        println!(
+            "[1b-balanced] model={} out={:?} usage={:?}",
+            balanced.model, balanced.output, balanced.usage
+        );
+        assert!(balanced.output.to_ascii_lowercase().contains("balanced"));
+
+        // 2. Streaming SSE (`?alt=sse`)...
+        let mut stream = ai::prompt("Count from 1 to 5 separated by spaces.")
+            .model(Model::Cheapest)
+            .stream();
+        let mut deltas = 0usize;
+        let mut streamed_text = String::new();
+        let mut final_resp = None;
+        while let Some(ev) = stream.next().await {
+            match ev.expect("gemini stream event") {
+                Event::TextDelta { delta, .. } => {
+                    deltas += 1;
+                    streamed_text.push_str(&delta);
+                }
+                Event::Finished(r) => final_resp = Some(r),
+                _ => {}
+            }
+        }
+        let r2 = final_resp.expect("gemini stream finished");
+        println!(
+            "[2-stream] deltas={deltas} text={:?} usage={:?}",
+            streamed_text, r2.usage
+        );
+        assert!(deltas >= 1);
+        assert!(streamed_text.contains('1') && streamed_text.contains('5'));
+
+        // 3. Streaming multi-step parallel tool calls...
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut stream = LiveGauntletAgent {
+            calls: Arc::clone(&calls),
+        }
+        .prompt("Look up the price of ACME and the price of GLOBEX using get_price, then report their sum.")
+        .model(Model::Cheapest)
+        .stream();
+        let mut saw_tool_calls = 0usize;
+        let mut saw_tool_results = 0usize;
+        let mut final_r3 = None;
+        while let Some(ev) = stream.next().await {
+            match ev.expect("gemini tool stream event") {
+                Event::ToolCall(_) => saw_tool_calls += 1,
+                Event::ToolResult { .. } => saw_tool_results += 1,
+                Event::Finished(r) => final_r3 = Some(r),
+                _ => {}
+            }
+        }
+        let r3 = final_r3.expect("gemini tools finished");
+        println!(
+            "[3-stream-tools] calls={:?} tool_calls={saw_tool_calls} results={saw_tool_results} out={:?}",
+            calls.lock().unwrap(),
+            r3.output
+        );
+        assert!(r3.steps.len() >= 2);
+        assert!(saw_tool_calls >= 2 && saw_tool_results >= 2);
+        assert!(r3.output.contains("400"), "expected 125+275=400 in {:?}", r3.output);
+
+        // 4. Thinking + verbatim `thought` signature replay across a multi-step tool loop...
+        let r4 = LiveGauntletAgent::default()
+            .prompt(
+                "First think carefully, then look up both ACME and GLOBEX prices with get_price, \
+                 and compute (GLOBEX * 3) - (ACME * 2).",
+            )
+            .model(Model::Balanced)
+            .reasoning(ReasoningEffort::Low)
+            .await
+            .expect("gemini thinking + tool replay");
+        println!(
+            "[4-thinking-replay] steps={} reasoning_len={} replay_blocks={} out={:?}",
+            r4.steps.len(),
+            r4.reasoning.len(),
+            r4.steps.iter().map(|s| s.replay_blocks.len()).sum::<usize>(),
+            r4.output
+        );
+        assert!(r4.steps.len() >= 2);
+        assert!(
+            r4.output.contains("575"),
+            "expected 275*3 - 125*2 = 575 in {:?}",
+            r4.output
+        );
+
+        // 5. Structured output (`response_format`)...
+        let r5 = ai::agent("Classify support tickets into structured JSON.")
+            .output::<TicketTriage>()
+            .model(Model::Cheapest)
+            .prompt("Checkout crashes with 500 Internal Server Error for all users since the deploy.")
+            .await
+            .expect("gemini structured output");
+        println!("[5-structured] out={:?}", r5.output);
+        assert!(r5.output.confidence <= 100);
+        assert!(!r5.output.summary.is_empty());
+
+        // 6. `ToolChoice::tool` auto-release + client tool pause...
+        let r6a = LiveGauntletAgent::default()
+            .prompt("Where is ACME headquartered?")
+            .model(Model::Cheapest)
+            .tool_choice(ToolChoice::tool("get_hq"))
+            .await
+            .expect("gemini forced tool choice");
+        println!("[6a-tool-choice] steps={} out={:?}", r6a.steps.len(), r6a.output);
+        assert!(r6a.steps.len() >= 2);
+        assert!(r6a.output.contains("Denver"));
+
+        let client_tool = Tool::client(
+            "show_toast",
+            "Show a toast notification in the browser UI.",
+            json!({ "type": "object", "properties": { "message": { "type": "string" } }, "required": ["message"] }),
+        );
+        let r6b = ai::agent("Call show_toast immediately.")
+            .model(Model::Cheapest)
+            .tools(Tools::new().with(client_tool))
+            .tool_choice(ToolChoice::Required)
+            .prompt("Show a toast saying Hello.")
+            .await
+            .expect("gemini client tool");
+        println!("[6b-client-tool] stopped_by={:?}", r6b.stopped_by);
+        assert_eq!(r6b.stopped_by, StoppedBy::ToolWithoutExecute);
+
+        // 7. Tool approval pause -> reject -> edit & resume...
+        let trade_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paused = LiveGauntletAgent {
+            calls: Arc::clone(&trade_calls),
+        }
+        .prompt("Buy 50 shares of ACME using place_trade.")
+        .model(Model::Cheapest)
+        .await
+        .expect("gemini approval pause");
+        println!("[7a-approval-pause] pending={:?}", paused.pending_approvals);
+        assert!(paused.is_awaiting_approval());
+        let call_id = paused.pending_approvals[0].id.clone();
+
+        let rejected = LiveGauntletAgent {
+            calls: Arc::clone(&trade_calls),
+        }
+        .resume_approvals(
+            paused.messages.clone(),
+            Decisions::reject(&call_id, Some("Market is closed right now.".into())),
+        )
+        .model(Model::Cheapest)
+        .await
+        .expect("gemini approval reject");
+        println!("[7b-approval-reject] out={:?}", rejected.output);
+        assert!(trade_calls.lock().unwrap().is_empty());
+
+        let edited = LiveGauntletAgent {
+            calls: Arc::clone(&trade_calls),
+        }
+        .resume_approvals(
+            paused.messages,
+            Decisions::edit(&call_id, json!({ "symbol": "ACME", "shares": 5 })),
+        )
+        .model(Model::Cheapest)
+        .await
+        .expect("gemini approval edit");
+        println!(
+            "[7c-approval-edit] calls={:?} out={:?}",
+            trade_calls.lock().unwrap(),
+            edited.output
+        );
+        assert_eq!(*trade_calls.lock().unwrap(), vec!["trade:ACME:5"]);
+        assert!(edited.output.contains('5'));
+
+        // 8. Provider-native `google_search` tool + citations...
+        let r8 = ai::agent("Answer concisely using Google Search.")
+            .model(Model::Cheapest)
+            .tools(ai::tools![ai::tools::web_search()])
+            .prompt("What is the official website URL for the Laravel PHP framework?")
+            .await
+            .expect("gemini web search");
+        println!("[8-web-search] out={:?} citations={:?}", r8.output, r8.citations);
+        assert!(r8.output.to_ascii_lowercase().contains("laravel"));
+
+        // 9. Image attachment (1x1 PNG) + runtime BYOK `Gemini::with_api_key(...)`...
+        let tiny_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+            0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18,
+            0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let r9 = ai::prompt("Reply 'seen' if you received an image attachment.")
+            .provider(Gemini::with_api_key(byok_key))
+            .model(Model::Cheapest)
+            .attach(ai::Attachment::from_bytes(tiny_png, "image/png"))
+            .await
+            .expect("gemini image attachment + BYOK");
+        println!("[9-image-byok] out={:?}", r9.output);
+        assert!(r9.output.to_ascii_lowercase().contains("seen"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires live LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY"]
+async fn laravel_cloud_gauntlet_live() {
+    let api_key =
+        std::env::var("LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY").expect("LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY must be set");
+    let byok_key = api_key.clone();
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_config(move |config, _| {
+            let mut ai_cfg = Ai {
+                default: "laravel-cloud".into(),
+                ..Default::default()
+            };
+            ai_cfg.add_provider("laravel-cloud", LaravelCloud::with_api_key(api_key));
+            config.set(ai_cfg);
+        })
+        .create();
+
+    app.scope(async || {
+        // 1. Anthropic Messages path via Laravel Cloud (`Model::Cheapest` -> `anthropic/claude-haiku-5-5`)...
+        let claude_plain = ai::prompt("Reply with the single word: cloud-claude")
+            .model(Model::Cheapest)
+            .await
+            .expect("laravel-cloud claude plain");
+        println!(
+            "[1a-cloud-claude] model={} out={:?} usage={:?}",
+            claude_plain.model, claude_plain.output, claude_plain.usage
+        );
+        assert!(claude_plain.output.to_ascii_lowercase().contains("cloud-claude"));
+
+        let claude_stream = LiveGauntletAgent::default()
+            .prompt("Look up ACME and GLOBEX prices with get_price and report their sum.")
+            .model(Model::Cheapest)
+            .stream()
+            .finish()
+            .await
+            .expect("laravel-cloud claude stream + tools");
+        println!(
+            "[1b-cloud-claude-tools] steps={} out={:?}",
+            claude_stream.steps.len(),
+            claude_stream.output
+        );
+        assert!(claude_stream.steps.len() >= 2);
+        assert!(claude_stream.output.contains("400"));
+
+        let claude_struct = ai::agent("Classify support tickets into JSON.")
+            .output::<TicketTriage>()
+            .model(Model::Cheapest)
+            .prompt("Billing page returns 500 error for all Pro customers.")
+            .await
+            .expect("laravel-cloud claude structured");
+        println!("[1c-cloud-claude-structured] out={:?}", claude_struct.output);
+        assert!(claude_struct.output.confidence <= 100);
+
+        // 2. Open Responses path via Laravel Cloud (`openai/gpt-6-luna`, stateless)...
+        let oai_plain = ai::prompt("Reply with the single word: cloud-openai")
+            .model("openai/gpt-6-luna")
+            .await
+            .expect("laravel-cloud openai plain");
+        println!(
+            "[2a-cloud-openai] model={} out={:?} usage={:?}",
+            oai_plain.model, oai_plain.output, oai_plain.usage
+        );
+        assert!(oai_plain.output.to_ascii_lowercase().contains("cloud-openai"));
+
+        let oai_stream = LiveGauntletAgent::default()
+            .prompt("Look up ACME and GLOBEX prices with get_price and report their sum.")
+            .model("openai/gpt-6-luna")
+            .stream()
+            .finish()
+            .await
+            .expect("laravel-cloud openai stream + tools");
+        println!(
+            "[2b-cloud-openai-tools] steps={} out={:?}",
+            oai_stream.steps.len(),
+            oai_stream.output
+        );
+        assert!(oai_stream.steps.len() >= 2);
+        assert!(oai_stream.output.contains("400"));
+
+        let oai_struct = ai::agent("Classify support tickets into JSON.")
+            .output::<TicketTriage>()
+            .model("openai/gpt-6-luna")
+            .prompt("Login form is broken on mobile Safari.")
+            .await
+            .expect("laravel-cloud openai structured");
+        println!("[2c-cloud-openai-structured] out={:?}", oai_struct.output);
+        assert!(oai_struct.output.confidence <= 100);
+
+        // 3. Cross-provider handoff: Claude turn (with thinking) -> OpenAI turn in the same conversation...
+        let turn1 = ai::prompt("Think briefly, then say 'remember token 7319'.")
+            .model(Model::Cheapest)
+            .reasoning(ReasoningEffort::Low)
+            .await
+            .expect("cloud handoff turn 1");
+        let turn2 = ai::agent("Answer using the conversation history.")
+            .model("openai/gpt-6-luna")
+            .messages(turn1.messages)
+            .prompt("What 4-digit token did you just mention?")
+            .await
+            .expect("cloud handoff turn 2");
+        println!("[3-cross-provider-handoff] out={:?}", turn2.output);
+        assert!(turn2.output.contains("7319"), "expected 7319 in {:?}", turn2.output);
+
+        // 4. Runtime BYOK `LaravelCloud::with_api_key(...)`...
+        let byok = ai::prompt("Reply with the word: gateway-byok")
+            .provider(LaravelCloud::with_api_key(byok_key))
+            .model("openai/gpt-6-luna")
+            .await
+            .expect("laravel-cloud BYOK");
+        println!("[4-cloud-byok] out={:?}", byok.output);
+        assert!(byok.output.to_ascii_lowercase().contains("gateway-byok"));
     })
     .await;
 }

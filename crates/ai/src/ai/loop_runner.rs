@@ -17,7 +17,7 @@ use super::error::{
 use super::events;
 use super::fake::{Recording, Reply};
 use super::message::{FinishReason, Message, ReasoningEffort, Role, StoppedBy, Usage};
-use super::provider::{ErasedTextProvider, ProviderTarget, Registry, ResolvedTarget, collect_step_stream};
+use super::provider::{ErasedTextProvider, ProviderTarget, Registry, ResolvedTarget, collect_step_stream_with_usage};
 use super::schema::Schema;
 use super::step::{
     BoxedMiddleware, Next, PendingStep, ResponseFormat, Step, StepEvent, StepResponse, StepResult, StepResultKind,
@@ -713,6 +713,7 @@ async fn run_single_target_with_emit_flag<A: Agent>(
                     provider: step_provider_name,
                     model: step_model_name,
                     error: error.to_string(),
+                    usage: None,
                 })
                 .await;
                 return Err(error);
@@ -804,6 +805,7 @@ async fn run_single_target_with_emit_flag<A: Agent>(
                     let mut tool_calls = Vec::new();
                     let mut citations = Vec::new();
                     let mut unfinished_inputs: BTreeMap<String, (String, String)> = BTreeMap::new();
+                    let mut reported_usage: Option<Usage> = None;
                     let mut finish = None;
 
                     while let Some(item) = step_stream.next().await {
@@ -863,6 +865,9 @@ async fn run_single_target_with_emit_flag<A: Agent>(
                                         }))
                                         .await;
                                 }
+                                StepEvent::Usage(usage) => {
+                                    reported_usage = Some(usage);
+                                }
                                 StepEvent::Finish(mut resp) => {
                                     if resp.text.is_empty() && !text.is_empty() {
                                         resp.text = std::mem::take(&mut text);
@@ -887,6 +892,7 @@ async fn run_single_target_with_emit_flag<A: Agent>(
                                     provider: step_provider_name,
                                     model: step_model_name,
                                     error: error.to_string(),
+                                    usage: reported_usage,
                                 })
                                 .await;
                                 return Err(error);
@@ -906,9 +912,41 @@ async fn run_single_target_with_emit_flag<A: Agent>(
                             .await;
                     }
 
-                    finish.ok_or_else(|| Error::msg("provider stream ended without a finish event"))?
+                    match finish {
+                        Some(resp) => resp,
+                        None => {
+                            let error = Error::msg("provider stream ended without a finish event");
+                            let _ = crate::event::dispatch(events::StepFailed {
+                                invocation_id: invocation_id.to_owned(),
+                                step_number,
+                                agent: agent_name.to_owned(),
+                                provider: step_provider_name,
+                                model: step_model_name,
+                                error: error.to_string(),
+                                usage: reported_usage,
+                            })
+                            .await;
+                            return Err(error);
+                        }
+                    }
                 } else {
-                    collect_step_stream(&mut step_stream, &step_provider_name, &step_model_name).await?
+                    match collect_step_stream_with_usage(&mut step_stream, &step_provider_name, &step_model_name).await
+                    {
+                        Ok(resp) => resp,
+                        Err((error, usage)) => {
+                            let _ = crate::event::dispatch(events::StepFailed {
+                                invocation_id: invocation_id.to_owned(),
+                                step_number,
+                                agent: agent_name.to_owned(),
+                                provider: step_provider_name,
+                                model: step_model_name,
+                                error: error.to_string(),
+                                usage,
+                            })
+                            .await;
+                            return Err(error);
+                        }
+                    }
                 }
             }
         };

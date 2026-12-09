@@ -42,18 +42,34 @@ pub trait TextProvider: Send + Sync + 'static {
 }
 
 pub(crate) async fn collect_step_stream(stream: &mut StepStream, provider: &str, model: &str) -> Result<StepResponse> {
+    collect_step_stream_with_usage(stream, provider, model)
+        .await
+        .map_err(|(error, _)| error)
+}
+
+pub(crate) async fn collect_step_stream_with_usage(
+    stream: &mut StepStream,
+    provider: &str,
+    model: &str,
+) -> std::result::Result<StepResponse, (Error, Option<super::message::Usage>)> {
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     let mut citations = Vec::new();
+    let mut reported_usage = None;
     let mut finish = None;
 
     while let Some(event) = stream.next().await {
-        match event? {
+        let event = match event {
+            Ok(event) => event,
+            Err(error) => return Err((error, reported_usage)),
+        };
+        match event {
             StepEvent::TextDelta { delta, .. } => text.push_str(&delta),
             StepEvent::ReasoningDelta { delta, .. } => reasoning.push_str(&delta),
             StepEvent::ToolCall(call) => tool_calls.push(call),
             StepEvent::Citation(citation) => citations.push(citation),
+            StepEvent::Usage(usage) => reported_usage = Some(usage),
             StepEvent::Finish(response) => finish = Some(response),
             StepEvent::TextStart { .. }
             | StepEvent::TextEnd { .. }
@@ -87,12 +103,15 @@ pub(crate) async fn collect_step_stream(stream: &mut StepStream, provider: &str,
         return Ok(response);
     }
 
-    Err(Error::from(ProviderError::new(
-        provider,
-        None,
-        "provider stream ended without a finish event",
-        true,
-    )))
+    Err((
+        Error::from(ProviderError::new(
+            provider,
+            None,
+            "provider stream ended without a finish event",
+            true,
+        )),
+        reported_usage,
+    ))
 }
 
 pub(crate) trait ErasedTextProvider: Send + Sync {

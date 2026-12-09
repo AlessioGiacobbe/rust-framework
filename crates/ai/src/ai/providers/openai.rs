@@ -462,6 +462,13 @@ impl OpenAiStreamState {
                 self.emit_finish(out);
             }
             "response.failed" | "error" => {
+                if let Some(usage) = payload
+                    .pointer("/response/usage")
+                    .filter(|v| v.is_object())
+                    .map(parse_openai_usage)
+                {
+                    out.push(Ok(StepEvent::Usage(usage)));
+                }
                 let message = payload
                     .pointer("/response/error/message")
                     .or_else(|| payload.pointer("/error/message"))
@@ -743,7 +750,9 @@ fn parse_openai_usage(raw: &Value) -> Usage {
         cache_read_input_tokens: raw
             .pointer("/input_tokens_details/cached_tokens")
             .and_then(Value::as_u64),
-        cache_write_input_tokens: None,
+        cache_write_input_tokens: raw
+            .pointer("/input_tokens_details/cache_write_tokens")
+            .and_then(Value::as_u64),
         reasoning_tokens: raw
             .pointer("/output_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64),

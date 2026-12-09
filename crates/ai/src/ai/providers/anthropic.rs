@@ -120,6 +120,15 @@ impl AnthropicProvider {
         let mut output_config = Map::new();
 
         if let Some((thinking, effort)) = encode_reasoning(&request.model, request.reasoning) {
+            if request.max_tokens.is_none()
+                && let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_u64)
+            {
+                let required = budget.saturating_add(4096);
+                let current = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(4096);
+                if current < required {
+                    body.insert("max_tokens".into(), json!(required));
+                }
+            }
             body.insert("thinking".into(), thinking);
             if let Some(effort) = effort {
                 output_config.insert("effort".into(), json!(effort));
@@ -284,7 +293,7 @@ struct AnthropicStreamState {
     tool_calls: Vec<ToolCall>,
     citations: Vec<Citation>,
     replay_blocks: Vec<ReplayBlock>,
-    usage: Usage,
+    raw_usage: Map<String, Value>,
     finish_reason: FinishReason,
     raw_finish_reason: Option<String>,
     blocks: BTreeMap<usize, BlockTracker>,
@@ -319,7 +328,7 @@ impl AnthropicStreamState {
             tool_calls: Vec::new(),
             citations: Vec::new(),
             replay_blocks: Vec::new(),
-            usage: Usage::default(),
+            raw_usage: Map::new(),
             finish_reason: FinishReason::Stop,
             raw_finish_reason: None,
             blocks: BTreeMap::new(),
@@ -339,7 +348,10 @@ impl AnthropicStreamState {
                         self.model = model.to_owned();
                     }
                     if let Some(usage) = message.get("usage") {
-                        apply_anthropic_usage(&mut self.usage, usage);
+                        merge_anthropic_usage(&mut self.raw_usage, usage);
+                        if !self.raw_usage.is_empty() {
+                            out.push(Ok(StepEvent::Usage(parse_anthropic_usage(&self.raw_usage))));
+                        }
                     }
                 }
             }
@@ -473,7 +485,10 @@ impl AnthropicStreamState {
                     self.finish_reason = map_anthropic_stop_reason(reason);
                 }
                 if let Some(usage) = payload.get("usage") {
-                    apply_anthropic_usage(&mut self.usage, usage);
+                    merge_anthropic_usage(&mut self.raw_usage, usage);
+                    if !self.raw_usage.is_empty() {
+                        out.push(Ok(StepEvent::Usage(parse_anthropic_usage(&self.raw_usage))));
+                    }
                 }
             }
             "message_stop" => {
@@ -506,7 +521,7 @@ impl AnthropicStreamState {
             tool_calls: std::mem::take(&mut self.tool_calls),
             finish_reason: self.finish_reason,
             raw_finish_reason: self.raw_finish_reason.take(),
-            usage: self.usage.clone(),
+            usage: parse_anthropic_usage(&self.raw_usage),
             provider: self.provider.clone(),
             model: self.model.clone(),
             response_id: self.response_id.take(),
@@ -566,10 +581,11 @@ fn parse_response(provider: &str, fallback_model: &str, payload: &Value) -> Step
         }
     }
 
-    let mut usage = Usage::default();
-    if let Some(u) = payload.get("usage") {
-        apply_anthropic_usage(&mut usage, u);
-    }
+    let usage = payload
+        .get("usage")
+        .and_then(Value::as_object)
+        .map(parse_anthropic_usage)
+        .unwrap_or_default();
 
     let raw_finish_reason = payload.get("stop_reason").and_then(Value::as_str).map(str::to_owned);
     let finish_reason = raw_finish_reason
@@ -863,22 +879,47 @@ fn encode_reasoning(model: &str, effort: ReasoningEffort) -> Option<(Value, Opti
     Some((json!({ "type": "enabled", "budget_tokens": budget }), None))
 }
 
-fn apply_anthropic_usage(usage: &mut Usage, raw: &Value) {
-    if let Some(input) = raw.get("input_tokens").and_then(Value::as_u64) {
-        let cache_read = raw.get("cache_read_input_tokens").and_then(Value::as_u64);
-        let cache_write = raw.get("cache_creation_input_tokens").and_then(Value::as_u64);
-        usage.input_tokens = input
-            .saturating_add(cache_read.unwrap_or(0))
-            .saturating_add(cache_write.unwrap_or(0));
-        if cache_read.is_some() {
-            usage.cache_read_input_tokens = cache_read;
+fn merge_anthropic_usage(acc: &mut Map<String, Value>, raw: &Value) {
+    let Some(obj) = raw.as_object() else {
+        return;
+    };
+    for (key, value) in obj {
+        if value.is_null() {
+            continue;
         }
-        if cache_write.is_some() {
-            usage.cache_write_input_tokens = cache_write;
+        if let Some(incoming_obj) = value.as_object()
+            && let Some(existing_obj) = acc.get_mut(key).and_then(Value::as_object_mut)
+        {
+            for (nested_key, nested_value) in incoming_obj {
+                if !nested_value.is_null() {
+                    existing_obj.insert(nested_key.clone(), nested_value.clone());
+                }
+            }
+            continue;
         }
+        acc.insert(key.clone(), value.clone());
     }
-    if let Some(output) = raw.get("output_tokens").and_then(Value::as_u64) {
-        usage.output_tokens = output;
+}
+
+fn parse_anthropic_usage(raw: &Map<String, Value>) -> Usage {
+    let input = raw.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = raw.get("cache_read_input_tokens").and_then(Value::as_u64);
+    let cache_write = raw.get("cache_creation_input_tokens").and_then(Value::as_u64);
+    let output = raw.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let reasoning = raw
+        .get("output_tokens_details")
+        .and_then(|details| details.get("thinking_tokens"))
+        .and_then(Value::as_u64);
+
+    // Anthropic reports input tokens exclusive of the cache buckets...
+    Usage {
+        input_tokens: input
+            .saturating_add(cache_read.unwrap_or(0))
+            .saturating_add(cache_write.unwrap_or(0)),
+        output_tokens: output,
+        cache_read_input_tokens: cache_read,
+        cache_write_input_tokens: cache_write,
+        reasoning_tokens: reasoning,
     }
 }
 

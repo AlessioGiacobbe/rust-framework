@@ -284,6 +284,7 @@ impl ChatStreamState {
             && usage.is_object()
         {
             self.usage = parse_chat_usage(usage);
+            out.push(Ok(StepEvent::Usage(self.usage.clone())));
         }
 
         let Some(choice) = payload.pointer("/choices/0") else {
@@ -607,7 +608,9 @@ fn parse_chat_usage(raw: &Value) -> Usage {
         cache_read_input_tokens: raw
             .pointer("/prompt_tokens_details/cached_tokens")
             .and_then(Value::as_u64),
-        cache_write_input_tokens: None,
+        cache_write_input_tokens: raw
+            .pointer("/prompt_tokens_details/cache_write_tokens")
+            .and_then(Value::as_u64),
         reasoning_tokens: raw
             .pointer("/completion_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64),

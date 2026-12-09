@@ -293,6 +293,13 @@ impl GeminiStreamState {
         let event_type = payload.get("event_type").and_then(Value::as_str).unwrap_or_default();
 
         if event_type == "error" || payload.get("error").is_some() {
+            let usage_container = payload
+                .get("interaction")
+                .filter(|v| v.get("usage").is_some_and(Value::is_object))
+                .or_else(|| payload.get("usage").is_some_and(Value::is_object).then_some(payload));
+            if let Some(container) = usage_container {
+                out.push(Ok(StepEvent::Usage(extract_usage(container))));
+            }
             let message = payload
                 .pointer("/error/message")
                 .and_then(Value::as_str)

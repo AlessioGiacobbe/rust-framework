@@ -56,6 +56,8 @@ pub struct StepFailed {
     pub model: String,
     /// Failure description.
     pub error: String,
+    /// Token usage the provider reported before the step failed, if any.
+    pub usage: Option<Usage>,
 }
 
 /// Dispatched when a tool finishes executing.
