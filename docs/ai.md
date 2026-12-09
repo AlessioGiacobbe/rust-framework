@@ -2,6 +2,11 @@
 
 - [Introduction](#introduction)
 - [Configuration](#configuration)
+    - [Laravel Cloud](#laravel-cloud)
+    - [Anthropic](#anthropic)
+    - [OpenAI](#openai)
+    - [Gemini](#gemini)
+    - [Ollama](#ollama)
     - [Providers and failover](#providers-and-failover)
     - [Runtime providers and user keys](#runtime-providers-and-user-keys)
     - [Custom providers](#custom-providers)
@@ -36,19 +41,18 @@
 <a name="introduction"></a>
 ## Introduction
 
-The `laravel::ai` module gives your application a unified interface for text generation, structured output, tool calling, streaming, and multi-step agents across AI providers. For example, a customer support application can define an agent with instructions and tools, prompt it from a route handler, and return its streamed reply directly to the browser:
+The `laravel::ai` module gives your application a unified interface for text generation, structured output, tool calling, streaming, and multi-step agents across AI providers like OpenAI, Anthropic, and Google Gemini. For example, a customer support application can define an agent with instructions and tools, prompt it from a route handler, and return its streamed reply directly to the browser:
 
 ```rust
 use laravel::ai;
 
 #[ai::agent(
-    model = "claude-sonnet-4-5",
+    model = "claude-sonnet-5-5",
     instructions = "You are a concise customer support assistant.",
     tools = [lookup_order],
 )]
 pub struct SupportAgent;
 
-/// Look up an order's shipping status by its order number.
 #[ai::tool]
 async fn lookup_order(order_id: u64) -> laravel::Result<String> {
     // Load the order from your database...
@@ -82,20 +86,81 @@ AI support is an optional Cargo feature so applications that do not use it pay z
 laravel-rust = { version = "1", features = ["ai"] }
 ```
 
-Laravel reads your provider settings from environment variables. Set an API key for the provider you want to use, and optionally set `AI_PROVIDER` to pick the default provider:
+Laravel reads provider settings from your `.env` file. Set `AI_PROVIDER` to choose the default provider (`anthropic`, `openai`, `gemini`, `laravel-cloud`, `ollama`, or a custom name you register in configuration). When `AI_PROVIDER` isn't set, Laravel defaults to `anthropic`:
 
-| Variable | Default | What it does |
-| --- | --- | --- |
-| `AI_PROVIDER` | `anthropic` | Selects the default provider: `anthropic`, `openai`, `gemini`, `laravel-cloud`, `ollama`, or a custom name you add in config. |
-| `ANTHROPIC_API_KEY` | None | API key for the built-in `anthropic` provider (Messages API). |
-| `ANTHROPIC_MODEL` | `claude-sonnet-4-5` | Default model for `anthropic`. Override tiers with `ANTHROPIC_CHEAPEST_MODEL` and `ANTHROPIC_SMARTEST_MODEL`. |
-| `OPENAI_API_KEY` | None | API key for the built-in `openai` provider (Responses API). |
-| `OPENAI_MODEL` | `gpt-5` | Default model for `openai`. Override tiers with `OPENAI_CHEAPEST_MODEL` and `OPENAI_SMARTEST_MODEL`. |
-| `GEMINI_API_KEY` | None | API key for the built-in `gemini` provider (Interactions API). Set `GEMINI_URL` to override the default base URL. |
-| `GEMINI_MODEL` | `gemini-4-hydrogen` | Default model for `gemini`. Override tiers with `GEMINI_CHEAPEST_MODEL` and `GEMINI_SMARTEST_MODEL`. |
-| `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY` | None | API key for the built-in `laravel-cloud` provider on [Laravel Cloud](https://laravel.com/cloud). Routes Claude models through the Anthropic Messages endpoint and other models through stateless Open Responses. |
-| `LARAVEL_CLOUD_MODEL_GATEWAY_URL` | `https://gateway.laravel.cloud` | Base URL for `laravel-cloud`. Override tiers with `LARAVEL_CLOUD_MODEL`, `LARAVEL_CLOUD_CHEAPEST_MODEL`, and `LARAVEL_CLOUD_SMARTEST_MODEL`. |
-| `OLLAMA_URL` | `http://localhost:11434/v1` | Base URL for the built-in `ollama` provider (Chat Completions API). Set `OLLAMA_MODEL` for its default model. |
+```ini
+AI_PROVIDER=anthropic
+```
+
+<a name="laravel-cloud"></a>
+### Laravel Cloud
+
+The [Laravel Cloud Model Gateway](https://laravel.com/cloud/docs/model-gateway) lets your application call models across providers through a single managed gateway on [Laravel Cloud](https://laravel.com/cloud):
+
+- **One API key across providers:** Access models from Anthropic, OpenAI, Google, Mistral, xAI, and more without managing separate accounts, keys, or billing cycles.
+- **Unified balance and spending caps:** Draw from a single credit balance and set per-key monthly spending limits to prevent runaway AI or agent costs.
+- **Automatic environment wiring:** Attaching the Model Gateway resource to an environment on Laravel Cloud injects `LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY` automatically, with usage tracking in the Cloud dashboard.
+
+For local development, you can mint a gateway key from the Cloud dashboard or with the Cloud CLI and add it to `.env`:
+
+```ini
+AI_PROVIDER=laravel-cloud
+LARAVEL_CLOUD_MODEL_GATEWAY_API_KEY=your-gateway-key
+```
+
+Model IDs use a `provider/model` format, like `anthropic/claude-sonnet-5-5` or `openai/gpt-6.2-sol`. Laravel routes Claude models through the gateway's Anthropic Messages endpoint and other models through stateless Open Responses automatically.
+
+Requests go to `https://gateway.laravel.cloud` by default (`LARAVEL_CLOUD_MODEL_GATEWAY_URL`), and you can override the default and tier models with `LARAVEL_CLOUD_MODEL`, `LARAVEL_CLOUD_CHEAPEST_MODEL`, and `LARAVEL_CLOUD_SMARTEST_MODEL`.
+
+<a name="anthropic"></a>
+### Anthropic
+
+To use Anthropic's Messages API, set `ANTHROPIC_API_KEY` in your `.env` file. You can also configure the default model or tier models (`Model::Cheapest` and `Model::Smartest`) through environment variables:
+
+```ini
+AI_PROVIDER=anthropic
+ANTHROPIC_API_KEY=your-api-key
+ANTHROPIC_MODEL=claude-sonnet-5-5
+```
+
+Override the tier models with `ANTHROPIC_CHEAPEST_MODEL` and `ANTHROPIC_SMARTEST_MODEL`, or point at a custom endpoint with `ANTHROPIC_BASE_URL`.
+
+<a name="openai"></a>
+### OpenAI
+
+To use OpenAI's Responses API, set `OPENAI_API_KEY` and switch `AI_PROVIDER` to `openai`:
+
+```ini
+AI_PROVIDER=openai
+OPENAI_API_KEY=your-api-key
+OPENAI_MODEL=gpt-6.2-sol
+```
+
+Override the tier models with `OPENAI_CHEAPEST_MODEL` and `OPENAI_SMARTEST_MODEL`.
+
+<a name="gemini"></a>
+### Gemini
+
+To use Google's Gemini Interactions API, set `GEMINI_API_KEY` and switch `AI_PROVIDER` to `gemini`:
+
+```ini
+AI_PROVIDER=gemini
+GEMINI_API_KEY=your-api-key
+GEMINI_MODEL=gemini-4-neon
+```
+
+Override the tier models with `GEMINI_CHEAPEST_MODEL` and `GEMINI_SMARTEST_MODEL`, or set `GEMINI_URL` to use a custom base URL.
+
+<a name="ollama"></a>
+### Ollama
+
+To run local models with Ollama through its OpenAI-compatible Chat Completions API, set `AI_PROVIDER=ollama` and choose the model you want to run. Laravel connects to `http://localhost:11434/v1` by default:
+
+```ini
+AI_PROVIDER=ollama
+OLLAMA_URL=http://localhost:11434/v1
+OLLAMA_MODEL=llama3.2
+```
 
 <a name="providers-and-failover"></a>
 ### Providers and failover
@@ -259,7 +324,7 @@ When you need a quick generation without defining a dedicated agent struct, call
 use laravel::ai;
 
 let summary = ai::prompt("Summarize this changelog in two bullets.")
-    .model("claude-haiku-4-5")
+    .model("claude-sonnet-5-5")
     .temperature(0.2)
     .await?
     .output;
@@ -287,7 +352,7 @@ use laravel::ai::{self, Agent};
 
 #[ai::agent(
     provider = "anthropic",
-    model = "claude-sonnet-4-5",
+    model = "claude-sonnet-5-5",
     instructions = "Summarize incoming support tickets in two concise sentences.",
     max_steps = 4,
 )]
@@ -321,7 +386,7 @@ pub struct BillingAgent {
 
 #[ai::agent(
     provider = "anthropic",
-    model = "claude-sonnet-4-5",
+    model = "claude-sonnet-5-5",
     max_steps = 10,
     timeout = 60.seconds(),
 )]
@@ -337,7 +402,7 @@ Any option declared in `#[ai::agent(...)]` can be overridden on a single call th
 ```rust
 let reply = BillingAgent { account_id: 42 }
     .prompt("Why was my invoice higher this month?")
-    .model("claude-opus-4-6")
+    .model("claude-opus-5-5")
     .max_steps(5)
     .await?;
 ```
@@ -372,7 +437,7 @@ When an agent sends long instructions or many tool definitions on every turn, en
 
 ```rust
 #[ai::agent(
-    model = "claude-sonnet-4-5",
+    model = "claude-sonnet-5-5",
     cache_instructions,
     cache_tool_definitions,
 )]
@@ -419,7 +484,7 @@ pub enum Priority {
 #[derive(Default)]
 pub struct TriageAgent;
 
-#[ai::agent(model = "claude-sonnet-4-5")]
+#[ai::agent(model = "claude-sonnet-5-5")]
 impl Agent for TriageAgent {
     type Output = TicketTriage;
 
@@ -490,7 +555,7 @@ async fn lookup_order(
     Ok(json!({ "order_id": order_id, "status": status }))
 }
 
-#[ai::agent(model = "claude-sonnet-4-5", tools = [lookup_order, ai::tools::web_search()])]
+#[ai::agent(model = "claude-sonnet-5-5", tools = [lookup_order, ai::tools::web_search()])]
 impl Agent for SupportAgent {
     fn instructions(&self) -> String {
         "Answer questions about customer orders.".into()
@@ -618,7 +683,7 @@ use laravel::ai::{self, Agent, PendingStep, Stop};
 #[derive(Default)]
 pub struct ResearchAgent;
 
-#[ai::agent(model = "claude-haiku-4-5")]
+#[ai::agent(model = "claude-sonnet-5-5")]
 impl Agent for ResearchAgent {
     fn instructions(&self) -> String {
         "Gather facts first, then synthesize a clear report.".into()
@@ -633,7 +698,7 @@ impl Agent for ResearchAgent {
 
     async fn prepare_step(&self, step: PendingStep) -> laravel::Result<PendingStep> {
         if step.number >= 3 {
-            return Ok(step.with_model("claude-opus-4-6").clear_tools());
+            return Ok(step.with_model("claude-opus-5-5").clear_tools());
         }
 
         Ok(step)
