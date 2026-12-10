@@ -755,9 +755,11 @@ impl<M> Builder<M> {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __db_values {
-    (@key $key:ident) => {
-        ::std::stringify!($key)
-    };
+    (@key $key:ident) => {{
+        // A raw identifier such as `r#type` names the column `type`.
+        let key = ::std::stringify!($key);
+        key.strip_prefix("r#").unwrap_or(key)
+    }};
     (@key $key:literal) => {
         $key
     };
