@@ -200,10 +200,6 @@ fn is_wrapped_name(mut name: &str, target: &str) -> bool {
     }
 }
 
-fn is_ulid_target<T>() -> bool {
-    is_wrapped_target::<T>(std::any::type_name::<ulid::Ulid>())
-}
-
 fn is_decimal_target<T>() -> bool {
     is_wrapped_target::<T>(std::any::type_name::<crate::numeric::Decimal>())
         || is_wrapped_target::<T>(crate::numeric::bigdecimal_type_name())
@@ -219,13 +215,6 @@ fn is_decimal_output<T>() -> bool {
 }
 
 fn check_special_slot<T>(slot: Slot<'_>) -> Result<(), Failure> {
-    if is_ulid_target::<T>()
-        && let Slot::Value(value) = slot
-        && let Some(text) = value.as_str()
-        && !super::text::ulid(text)
-    {
-        return Err(Failure::new(Kind::Invalid));
-    }
     if is_decimal_target::<T>()
         && let Slot::Value(value) = slot
     {
@@ -243,9 +232,6 @@ fn check_special_slot<T>(slot: Slot<'_>) -> Result<(), Failure> {
 }
 
 fn check_special_key<K>(key: &str) -> Result<(), Failure> {
-    if is_ulid_target::<K>() && !super::text::ulid(key) {
-        return Err(Failure::new(Kind::Invalid));
-    }
     if is_decimal_target::<K>() && crate::numeric::validate_decimal_text(key).is_err() {
         return Err(Failure::new(Kind::Invalid));
     }
@@ -2360,22 +2346,22 @@ mod tests {
         use std::rc::Rc;
         use std::sync::{Arc, Mutex, RwLock};
 
-        let ulid = std::any::type_name::<ulid::Ulid>();
+        let ulid = std::any::type_name::<crate::str::Ulid>();
         for _ in 0..2 {
-            assert!(is_wrapped_target::<ulid::Ulid>(ulid));
-            assert!(is_wrapped_target::<PhantomData<ulid::Ulid>>(ulid));
-            assert!(is_wrapped_target::<PhantomData<Option<Box<ulid::Ulid>>>>(ulid));
-            assert!(is_wrapped_target::<Arc<Rc<Cell<ulid::Ulid>>>>(ulid));
-            assert!(is_wrapped_target::<Mutex<RwLock<RefCell<ulid::Ulid>>>>(ulid));
-            assert!(is_wrapped_target::<Cow<'static, ulid::Ulid>>(ulid));
-            assert!(is_wrapped_target::<Sometimes<ulid::Ulid>>(ulid));
-            assert!(is_wrapped_target::<Wrapping<Saturating<ulid::Ulid>>>(ulid));
+            assert!(is_wrapped_target::<crate::str::Ulid>(ulid));
+            assert!(is_wrapped_target::<PhantomData<crate::str::Ulid>>(ulid));
+            assert!(is_wrapped_target::<PhantomData<Option<Box<crate::str::Ulid>>>>(ulid));
+            assert!(is_wrapped_target::<Arc<Rc<Cell<crate::str::Ulid>>>>(ulid));
+            assert!(is_wrapped_target::<Mutex<RwLock<RefCell<crate::str::Ulid>>>>(ulid));
+            assert!(is_wrapped_target::<Cow<'static, crate::str::Ulid>>(ulid));
+            assert!(is_wrapped_target::<Sometimes<crate::str::Ulid>>(ulid));
+            assert!(is_wrapped_target::<Wrapping<Saturating<crate::str::Ulid>>>(ulid));
             assert!(!is_wrapped_target::<i64>(ulid));
             assert!(!is_wrapped_target::<PhantomData<i64>>(ulid));
             assert!(!is_wrapped_target::<PhantomData<String>>(ulid));
-            assert!(!is_wrapped_target::<Vec<ulid::Ulid>>(ulid));
-            assert!(!is_wrapped_target::<Option<Vec<ulid::Ulid>>>(ulid));
-            assert!(!is_wrapped_target::<ulid::Ulid>(std::any::type_name::<String>()));
+            assert!(!is_wrapped_target::<Vec<crate::str::Ulid>>(ulid));
+            assert!(!is_wrapped_target::<Option<Vec<crate::str::Ulid>>>(ulid));
+            assert!(!is_wrapped_target::<crate::str::Ulid>(std::any::type_name::<String>()));
         }
     }
 }

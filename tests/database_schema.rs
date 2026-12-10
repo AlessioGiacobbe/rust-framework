@@ -1481,12 +1481,12 @@ async fn ulid_lookups_use_the_columns_index_on_postgres() -> laravel::Result<()>
             table.ulid("code").unique();
         })
         .await?;
-    let id: ulid::Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?;
+    let id: laravel::str::Ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse()?;
     db.table("sb_ulids").insert(values! { id: id, code: id }).await?;
     assert_eq!(
         db.table("sb_ulids")
             .filter(col("id").eq(id))
-            .value::<ulid::Ulid>("code")
+            .value::<laravel::str::Ulid>("code")
             .await?,
         Some(id)
     );

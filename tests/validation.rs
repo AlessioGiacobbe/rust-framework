@@ -2687,9 +2687,9 @@ async fn canonical_form_parity_holds_for_uuid_ulid_ip_and_timestamp() {
         id_b: uuid::Uuid,
         #[validate(distinct, doesnt_contain("550e8400-e29b-41d4-a716-446655440000"))]
         uuids: Vec<uuid::Uuid>,
-        ulid_a: ulid::Ulid,
+        ulid_a: laravel::str::Ulid,
         #[validate(different(ulid_a))]
-        ulid_b: ulid::Ulid,
+        ulid_b: laravel::str::Ulid,
         ip_a: std::net::IpAddr,
         #[validate(different(ip_a), not_one_of("::1"))]
         ip_b: std::net::IpAddr,
@@ -3587,15 +3587,15 @@ async fn wrapped_and_keyed_ulids_reject_values_exceeding_128_bits() {
     #[derive(Deserialize, Validate)]
     #[validate(anyone)]
     struct UlidContainers {
-        ids: Vec<ulid::Ulid>,
-        wrapped: Option<Box<ulid::Ulid>>,
-        by_id: HashMap<ulid::Ulid, String>,
+        ids: Vec<laravel::str::Ulid>,
+        wrapped: Option<Box<laravel::str::Ulid>>,
+        by_id: HashMap<laravel::str::Ulid, String>,
     }
 
     let app = api_app(|route: &mut Router| {
         route.post("/ulids", |Valid(_): Valid<UlidContainers>| async { "ok" });
         route.post("/ulids-parse", |request: Request| async move {
-            let _ids: Vec<ulid::Ulid> = request.json()?;
+            let _ids: Vec<laravel::str::Ulid> = request.json()?;
             Ok::<_, laravel::Error>("ok")
         });
     });

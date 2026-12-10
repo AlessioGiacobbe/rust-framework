@@ -11,7 +11,7 @@ use laravel::http::Request;
 use laravel::model::{
     BelongsTo, BelongsToMany, Draft, Fill, HasMany, Hooks, ModelNotFound, create, model, row, update,
 };
-use laravel::str::Uuid;
+use laravel::str::{Ulid, Uuid};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel::validation::{Valid, Validate};
@@ -2934,6 +2934,39 @@ async fn encrypted_columns_that_no_key_decrypts_fail_the_query() -> laravel::Res
             error.contains("token") && error.contains("The MAC is invalid."),
             "{error}"
         );
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn ulid_model_keys_generate_store_and_serialize_in_lowercase() -> laravel::Result<()> {
+    #[model]
+    pub struct Ticket {
+        pub id: Ulid,
+        pub title: String,
+    }
+
+    let app = app();
+
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("tickets", |table| {
+                table.ulid("id").primary();
+                table.string("title");
+            })
+            .await?;
+
+        let ticket = create!(Ticket { title: "first" }).await?;
+        let stored: String = db::table("tickets").value("id").await?.expect("a row");
+
+        assert_eq!(stored, ticket.id.to_string());
+        assert_eq!(stored, stored.to_lowercase());
+        assert_eq!(stored.len(), 26);
+        assert_eq!(Ticket::find(ticket.id).await?.map(|found| found.id), Some(ticket.id));
+        assert_eq!(serde_json::to_value(&ticket)?["id"], json!(stored));
 
         Ok(())
     })

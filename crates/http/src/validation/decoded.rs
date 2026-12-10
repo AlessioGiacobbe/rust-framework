@@ -283,7 +283,7 @@ pub enum Decoded<'a> {
     Decimal(Box<crate::numeric::Decimal>),
     String(Box<str>),
     Uuid(uuid::Uuid),
-    Ulid(Box<ulid::Ulid>),
+    Ulid(Box<crate::str::Ulid>),
     Ip(Box<IpAddr>),
     Timestamp(jiff::Timestamp),
     Date(jiff::civil::Date),
@@ -685,9 +685,7 @@ impl<'a> Decoded<'a> {
                 .is_some_and(|exp| *actual == exp),
             Self::String(actual) => actual.as_ref() == expected,
             Self::Uuid(actual) => uuid::Uuid::try_parse(expected).ok() == Some(*actual),
-            Self::Ulid(actual) => {
-                super::text::ulid(expected) && ulid::Ulid::from_string(expected).ok().as_ref() == Some(actual.as_ref())
-            }
+            Self::Ulid(actual) => expected.parse::<crate::str::Ulid>().ok().as_ref() == Some(actual.as_ref()),
             Self::Ip(actual) => expected.parse::<IpAddr>().ok().as_ref() == Some(actual.as_ref()),
             Self::Timestamp(actual) => expected.parse::<jiff::Timestamp>().ok() == Some(*actual),
             Self::Date(actual) => expected.parse::<jiff::civil::Date>().ok() == Some(*actual),
@@ -1298,7 +1296,7 @@ impl Project for uuid::Uuid {
     }
 }
 
-impl Project for ulid::Ulid {
+impl Project for crate::str::Ulid {
     fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
         Decoded::Ulid(Box::new(*self))
     }

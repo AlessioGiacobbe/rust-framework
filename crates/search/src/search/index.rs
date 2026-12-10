@@ -178,7 +178,7 @@ kinds! {
     Timestamp: jiff::Timestamp => |time| json(&Value::Timestamp(Some(*time)));
     Date: jiff::civil::Date => |date| json(&Value::Date(Some(*date)));
     Id: uuid::Uuid => |id| Json::String(id.to_string());
-    Id: ulid::Ulid => |id| Json::String(id.to_string());
+    Id: laravel_core::str::Ulid => |id| Json::String(id.to_string());
 }
 
 fn float_json(value: f64) -> Json {

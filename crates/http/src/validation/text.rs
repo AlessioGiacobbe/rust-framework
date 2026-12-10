@@ -199,8 +199,7 @@ pub(super) fn hex_color(text: &str) -> bool {
 }
 
 pub(super) fn ulid(text: &str) -> bool {
-    // The parser truncates excess high bits, so check that the ULID fits 128 bits...
-    text.len() == 26 && matches!(text.as_bytes()[0], b'0'..=b'7') && ulid::Ulid::from_string(text).is_ok()
+    text.parse::<crate::str::Ulid>().is_ok()
 }
 
 pub(super) fn base64(text: &str) -> bool {
