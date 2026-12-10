@@ -138,7 +138,7 @@ impl Middleware for TrustHosts {
     }
 }
 
-fn matches(pattern: &str, host: &str) -> bool {
+pub(crate) fn matches(pattern: &str, host: &str) -> bool {
     pattern.strip_prefix("*.").map_or_else(
         || host.eq_ignore_ascii_case(pattern),
         |parent| is_subdomain(host, parent),

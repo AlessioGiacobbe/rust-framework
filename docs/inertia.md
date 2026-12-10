@@ -972,6 +972,12 @@ Use the [Inertia DevTools extension](https://inertiajs.com/docs/devtools) to ins
 
 Laravel records only when `APP_ENV=local` and the browser connects over loopback. It keeps recent entries in memory and does not record request bodies or credential headers. For client-side details such as visit grouping, run the Vite development server.
 
+If you reach your local application through another host, such as a tunnel or a remote development environment, list that host in `INERTIA_DEVTOOLS_HOSTS`, separated by commas. A name such as `*.example.com` matches every subdomain of `example.com`. Laravel then records requests to those hosts from any address when `APP_ENV=local`:
+
+```ini
+INERTIA_DEVTOOLS_HOSTS=*.ngrok.app
+```
+
 <a name="testing-pages"></a>
 ## Testing pages
 
