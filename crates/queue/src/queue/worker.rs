@@ -120,7 +120,7 @@ impl Worker {
                 .await;
 
             Ok(Processed {
-                name: payload.display_name.clone().unwrap_or_else(|| payload.job.clone()),
+                name: payload.name().to_owned(),
                 outcome,
                 duration,
                 error: error.map(|error| error.to_string()),
@@ -243,7 +243,7 @@ impl Run<'_> {
             }
             Err(_) => (
                 Outcome::Failed {
-                    error: JobTimedOut::new(self.timeout).into(),
+                    error: JobTimedOut::new(self.payload.name(), self.timeout).into(),
                     retry: true,
                 },
                 None,
@@ -370,7 +370,9 @@ impl Run<'_> {
             .await
             .is_err()
         {
-            payload.report(JobTimedOut::new(self.timeout).into(), context).await;
+            payload
+                .report(JobTimedOut::new(payload.name(), self.timeout).into(), context)
+                .await;
         }
         payload
             .in_context_with(context, async {
@@ -421,13 +423,13 @@ async fn exhausted(job: &Reserved, payload: &Payload, options: &JobOptions, erro
     if expired(payload, options) {
         return Some(crate::error::fail(format!(
             "`{}` has run past its `retry_for`",
-            payload.job
+            payload.name()
         )));
     }
     if options.retry_for.is_none() && job.attempts() > tries {
         return Some(crate::error::fail(format!(
             "`{}` has been attempted more than its {tries} `tries` allow",
-            payload.job
+            payload.name()
         )));
     }
 

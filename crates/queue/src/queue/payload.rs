@@ -260,6 +260,11 @@ impl Payload {
         .await
     }
 
+    /// The job's name as the worker lists it: its display name, or else its registered name.
+    pub(crate) fn name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.job)
+    }
+
     pub fn span(&self, place: Place<'_>) -> tracing::Span {
         let manager = Context::current().map(|context| super::QueueManager::of(context.services()));
         tracing::info_span!(

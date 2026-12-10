@@ -248,15 +248,23 @@ pub struct ParseIdError(
 
 /// The error for a job that ran longer than its `timeout` and was stopped.
 ///
-/// The attempt counts as a failure, so the worker retries the job while it has tries left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// The attempt counts as a failure, so the worker retries the job while it has tries left. Its
+/// message names the job, so a report of the failure says which job ran too long.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub struct JobTimedOut {
+    job: String,
     after: Duration,
 }
 
 impl JobTimedOut {
-    pub(crate) const fn new(after: Duration) -> Self {
-        Self { after }
+    pub(crate) fn new(job: impl Into<String>, after: Duration) -> Self {
+        Self { job: job.into(), after }
+    }
+
+    /// The name of the job that ran too long, as the worker lists it.
+    #[must_use]
+    pub fn job(&self) -> &str {
+        &self.job
     }
 
     /// How long the attempt was allowed to run.
@@ -268,7 +276,7 @@ impl JobTimedOut {
 
 impl fmt::Display for JobTimedOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the job ran longer than its timeout of {}", self.after())
+        write!(f, "`{}` ran longer than its timeout of {}", self.job, self.after())
     }
 }
 
