@@ -63,7 +63,7 @@ pub(super) fn password(field: &Field<'_>) -> Option<Message> {
 pub(super) fn json(field: &Field<'_>) -> Option<Message> {
     let text = match field.decoded {
         Decoded::Raw(raw) => raw_scalar_text(raw),
-        Decoded::Json(value) => match value {
+        Decoded::Json(value) => match value.as_ref() {
             serde_json::Value::String(text) => Some(Cow::Borrowed(text.as_str())),
             serde_json::Value::Number(number) => Some(Cow::Owned(if number.is_f64() {
                 float_text(number.as_f64()?)
@@ -253,15 +253,17 @@ fn choice(field: &Field<'_>, values: &[String]) -> bool {
 }
 
 pub(super) fn raw_scalar_text(value: &InputValue) -> Option<Cow<'_, str>> {
-    match value {
-        InputValue::String(s) => Some(Cow::Borrowed(s)),
-        InputValue::Number(n) => Some(Cow::Owned(if n.is_f64() {
+    use crate::http::input::InputKind;
+
+    match value.kind() {
+        InputKind::String(s) => Some(Cow::Borrowed(s)),
+        InputKind::Number(n) => Some(Cow::Owned(if n.is_f64() {
             float_text(n.as_f64()?)
         } else {
             n.to_string()
         })),
-        InputValue::Bool(b) => Some(Cow::Borrowed(if *b { "1" } else { "" })),
-        InputValue::Null => Some(Cow::Borrowed("")),
+        InputKind::Bool(b) => Some(Cow::Borrowed(if b { "1" } else { "" })),
+        InputKind::Null => Some(Cow::Borrowed("")),
         _ => None,
     }
 }

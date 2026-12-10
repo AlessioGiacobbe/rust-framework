@@ -154,14 +154,16 @@ fn labels(field: &Field<'_>, others: &[String]) -> String {
 /// Parses a submitted value as a boolean using the single accepted/declined vocabulary shared by
 /// validation rules and typed deserialization.
 pub(super) fn parse_bool(value: &InputValue) -> Option<bool> {
-    match value {
-        InputValue::Bool(value) => Some(*value),
-        InputValue::Number(number) => match number.as_i64() {
+    use crate::http::input::InputKind;
+
+    match value.kind() {
+        InputKind::Bool(value) => Some(value),
+        InputKind::Number(number) => match number.as_i64() {
             Some(1) => Some(true),
             Some(0) => Some(false),
             _ => None,
         },
-        InputValue::String(text) => parse_bool_str(text),
+        InputKind::String(text) => parse_bool_str(text),
         _ => None,
     }
 }
@@ -175,11 +177,13 @@ pub(super) fn parse_bool_str(text: &str) -> Option<bool> {
 }
 
 pub(super) fn raw_filled(submitted: Option<&InputValue>) -> bool {
-    match submitted {
-        None | Some(InputValue::Null) => false,
-        Some(InputValue::String(value)) => !blank(value),
-        Some(InputValue::Array(value)) => !value.is_empty(),
-        Some(InputValue::Object(value)) => !value.is_empty(),
+    use crate::http::input::InputKind;
+
+    match submitted.map(InputValue::kind) {
+        None | Some(InputKind::Null) => false,
+        Some(InputKind::String(value)) => !blank(value),
+        Some(InputKind::Array(value)) => !value.is_empty(),
+        Some(InputKind::Object(value)) => !value.is_empty(),
         Some(_) => true,
     }
 }

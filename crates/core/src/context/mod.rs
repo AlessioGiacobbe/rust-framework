@@ -217,8 +217,19 @@ pub struct RequestState {
 
 #[derive(Default)]
 struct ColdRequestState {
-    input: Mutex<Option<Arc<serde_json::Map<String, serde_json::Value>>>>,
+    input: Mutex<Option<Arc<FormInput>>>,
     locals: Locals,
+}
+
+type FormMap = Arc<serde_json::Map<String, serde_json::Value>>;
+
+/// A request's form input, built only once something flashes it, alongside a lightweight lookup
+/// for the submitted `_form` name so error rendering doesn't convert the whole body just to read
+/// one field.
+struct FormInput {
+    submitted_form: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    make: Mutex<Option<Box<dyn FnOnce() -> FormMap + Send>>>,
+    made: OnceLock<FormMap>,
 }
 
 impl std::fmt::Debug for RequestState {
@@ -383,21 +394,50 @@ impl RequestState {
 
     /// The input the request's form was validated from, which a failed validation flashes.
     pub fn form_input(&self) -> Option<Arc<serde_json::Map<String, serde_json::Value>>> {
-        self.cold
+        let input = self
+            .cold
             .get()?
             .input
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone()?;
+        let made = input.made.get_or_init(|| {
+            let make = input.make.lock().unwrap_or_else(PoisonError::into_inner).take();
+            make.map_or_else(Default::default, |make| make())
+        });
+
+        Some(Arc::clone(made))
     }
 
-    pub fn set_form_input(&self, input: Arc<serde_json::Map<String, serde_json::Value>>) {
+    /// The request's submitted `_form` field, read without converting the whole body to JSON.
+    pub fn submitted_form(&self) -> Option<String> {
+        let input = self
+            .cold
+            .get()?
+            .input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        (input.submitted_form)()
+    }
+
+    /// Register lazy providers for the request's submitted `_form` name and flashable form input.
+    pub fn set_form_input(
+        &self,
+        submitted_form: impl Fn() -> Option<String> + Send + Sync + 'static,
+        input: impl FnOnce() -> Arc<serde_json::Map<String, serde_json::Value>> + Send + 'static,
+    ) {
+        let input = FormInput {
+            submitted_form: Box::new(submitted_form),
+            make: Mutex::new(Some(Box::new(input))),
+            made: OnceLock::new(),
+        };
         *self
             .cold
             .get_or_init(Box::default)
             .input
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(input);
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(input));
     }
 
     /// The request's own `T`, created the first time it's asked for. The session keeps the

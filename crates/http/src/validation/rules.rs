@@ -71,13 +71,13 @@ rule_values!(
 
 impl From<i128> for RuleValue {
     fn from(value: i128) -> Self {
-        Self(InputValue::Number(crate::http::input::InputNumber::from(value)))
+        Self(InputValue::number(crate::http::input::InputNumber::from(value)))
     }
 }
 
 impl From<u128> for RuleValue {
     fn from(value: u128) -> Self {
-        Self(InputValue::Number(crate::http::input::InputNumber::from(value)))
+        Self(InputValue::number(crate::http::input::InputNumber::from(value)))
     }
 }
 
@@ -101,13 +101,13 @@ impl From<&str> for RuleValue {
 
 impl From<Cow<'_, str>> for RuleValue {
     fn from(value: Cow<'_, str>) -> Self {
-        Self(InputValue::String(value.into_owned()))
+        Self(InputValue::from_owned_string(value.into_owned()))
     }
 }
 
 impl<T: Into<RuleValue>> From<Vec<T>> for RuleValue {
     fn from(values: Vec<T>) -> Self {
-        Self(InputValue::Array(
+        Self(InputValue::array(
             values.into_iter().map(|value| value.into().0).collect(),
         ))
     }
@@ -115,7 +115,7 @@ impl<T: Into<RuleValue>> From<Vec<T>> for RuleValue {
 
 impl<T: Into<RuleValue>, const N: usize> From<[T; N]> for RuleValue {
     fn from(values: [T; N]) -> Self {
-        Self(InputValue::Array(
+        Self(InputValue::array(
             values.into_iter().map(|value| value.into().0).collect(),
         ))
     }
@@ -123,7 +123,7 @@ impl<T: Into<RuleValue>, const N: usize> From<[T; N]> for RuleValue {
 
 impl<T: Clone + Into<RuleValue>> From<&[T]> for RuleValue {
     fn from(values: &[T]) -> Self {
-        Self(InputValue::Array(
+        Self(InputValue::array(
             values.iter().map(|value| RuleValue::from(value).0).collect(),
         ))
     }
@@ -131,7 +131,7 @@ impl<T: Clone + Into<RuleValue>> From<&[T]> for RuleValue {
 
 impl<T: Into<RuleValue>> From<Option<T>> for RuleValue {
     fn from(value: Option<T>) -> Self {
-        Self(value.map_or(InputValue::Null, |value| value.into().0))
+        Self(value.map_or_else(InputValue::null, |value| value.into().0))
     }
 }
 

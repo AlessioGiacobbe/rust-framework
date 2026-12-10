@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::http::Request;
+use crate::http::input::InputKind;
 pub use crate::http::input::{InputNumber, InputObject, InputValue};
 
 pub(crate) mod invalid_input;
@@ -324,8 +325,8 @@ async fn validate_root<T: Validate + Sync + ?Sized>(value: &T) -> Result<(), Val
     let empty_failures = HashMap::new();
     let mut validation = Validation::default();
 
-    match (&tree, &raw) {
-        (Decoded::Struct(decoded_struct), InputValue::Object(input)) => {
+    match (&tree, raw.kind()) {
+        (Decoded::Struct(decoded_struct), InputKind::Object(input)) => {
             let rules = (decoded_struct.rules)();
             validation = rules
                 .validate_decoded(&tree, input, &empty_failures, None, ValidationMode::Request)
@@ -841,23 +842,23 @@ impl<'a> FieldInternals<'a> for Field<'a> {
     fn decoded_input_value(&self) -> Option<InputValue> {
         match self.decoded {
             Decoded::Missing | Decoded::Null => None,
-            Decoded::Bool(b) => Some(InputValue::Bool(*b)),
-            Decoded::Int(n) => Some(InputValue::String(n.to_string())),
-            Decoded::UInt(n) => Some(InputValue::String(n.to_string())),
-            Decoded::F32(n) => Some(InputValue::String(n.to_string())),
-            Decoded::F64(n) => Some(InputValue::String(n.to_string())),
-            Decoded::Decimal(d) => Some(InputValue::String(d.to_string())),
-            Decoded::String(s) => Some(InputValue::String(s.clone())),
-            Decoded::Uuid(u) => Some(InputValue::String(u.to_string())),
-            Decoded::Ulid(u) => Some(InputValue::String(u.to_string())),
-            Decoded::Ip(ip) => Some(InputValue::String(ip.to_string())),
-            Decoded::Timestamp(t) => Some(InputValue::String(t.to_string())),
-            Decoded::Date(d) => Some(InputValue::String(d.to_string())),
-            Decoded::DateTime(dt) => Some(InputValue::String(dt.to_string())),
-            Decoded::Time(t) => Some(InputValue::String(t.to_string())),
-            Decoded::ZonedDateTime(z) => Some(InputValue::String(z.to_string())),
-            Decoded::SignedDuration(d) => Some(InputValue::String(d.to_string())),
-            Decoded::Json(v) => Some(InputValue::from(v.clone())),
+            Decoded::Bool(b) => Some(InputValue::bool(*b)),
+            Decoded::Int(n) => Some(InputValue::from_owned_string(n.to_string())),
+            Decoded::UInt(n) => Some(InputValue::from_owned_string(n.to_string())),
+            Decoded::F32(n) => Some(InputValue::from_owned_string(n.to_string())),
+            Decoded::F64(n) => Some(InputValue::from_owned_string(n.to_string())),
+            Decoded::Decimal(d) => Some(InputValue::from_owned_string(d.to_string())),
+            Decoded::String(s) => Some(InputValue::string(s)),
+            Decoded::Uuid(u) => Some(InputValue::from_owned_string(u.to_string())),
+            Decoded::Ulid(u) => Some(InputValue::from_owned_string(u.to_string())),
+            Decoded::Ip(ip) => Some(InputValue::from_owned_string(ip.to_string())),
+            Decoded::Timestamp(t) => Some(InputValue::from_owned_string(t.to_string())),
+            Decoded::Date(d) => Some(InputValue::from_owned_string(d.to_string())),
+            Decoded::DateTime(dt) => Some(InputValue::from_owned_string(dt.to_string())),
+            Decoded::Time(t) => Some(InputValue::from_owned_string(t.to_string())),
+            Decoded::ZonedDateTime(z) => Some(InputValue::from_owned_string(z.to_string())),
+            Decoded::SignedDuration(d) => Some(InputValue::from_owned_string(d.to_string())),
+            Decoded::Json(v) => Some(InputValue::from((**v).clone())),
             Decoded::Raw(raw) => Some((*raw).clone()),
             _ => None,
         }
@@ -1874,8 +1875,8 @@ struct Owner<'a> {
 
 /// The text a transform such as `trim` rewrote, which rules check in place of the submitted text.
 fn transformed_text(decoded: &Decoded<'_>, raw: Option<&InputValue>) -> Option<InputValue> {
-    match (decoded, raw) {
-        (Decoded::String(text), Some(InputValue::String(raw))) if raw != text => Some(InputValue::String(text.clone())),
+    match (decoded, raw.and_then(InputValue::as_str)) {
+        (Decoded::String(text), Some(raw)) if raw != text.as_ref() => Some(InputValue::string(text)),
         _ => None,
     }
 }
@@ -2011,10 +2012,7 @@ fn validate_decoded_children<'a>(
         let entries: Vec<(String, &Decoded<'_>, Option<&InputValue>)> = match decoded {
             Decoded::Struct(child_struct) => {
                 let child_rules = (child_struct.rules)();
-                let child_obj = match raw {
-                    Some(InputValue::Object(obj)) => obj,
-                    _ => &EMPTY_OBJECT,
-                };
+                let child_obj = raw.and_then(InputValue::as_object).unwrap_or(&EMPTY_OBJECT);
                 return child_rules
                     .validate_decoded_object(Some(decoded), child_obj, walk, ctx, validation)
                     .await;
@@ -2036,43 +2034,55 @@ fn validate_decoded_children<'a>(
                     );
                     return Ok(());
                 }
-                let raw_object = match raw {
-                    Some(InputValue::Object(obj)) => Some(obj),
-                    _ => None,
-                };
+                let raw_object = raw.and_then(InputValue::as_object);
                 map.entries
                     .iter()
                     .map(|(key, _, value)| (key.clone(), value, raw_object.and_then(|obj| obj.get(key))))
                     .collect()
             }
-            // A set projects one item per submitted entry in this order (see `project_set`)...
-            Decoded::Set(set) => match raw.and_then(sorted_list_entries) {
-                Some(raw_entries) => set
-                    .items
-                    .iter()
-                    .zip(raw_entries)
-                    .map(|(value, (key, raw))| (key, value, Some(raw)))
-                    .collect(),
-                None => indexed_entries(&set.items),
-            },
-            Decoded::List(items) => match raw.and_then(list_entries) {
-                // Keep the submitted order of a sparse object such as `{"7": .., "2": ..}`, pairing each...
-                // entry with the item its index sorts to...
-                Some(raw_entries) => {
-                    let mut by_index: Vec<usize> = (0..raw_entries.len()).collect();
-                    by_index.sort_by_key(|&at| raw_entries[at].0.parse::<usize>().unwrap_or(usize::MAX));
-                    let mut item_at = vec![0; raw_entries.len()];
-                    for (item, submitted) in by_index.into_iter().enumerate() {
-                        item_at[submitted] = item;
-                    }
-                    raw_entries
-                        .into_iter()
-                        .zip(item_at)
-                        .filter_map(|((key, raw), item)| Some((key, items.get(item)?, Some(raw))))
-                        .collect()
+            // A set projects one item per submitted entry in this order (see `project_set`).
+            Decoded::Set(set) => {
+                if let Some(raw_items) = raw.and_then(InputValue::as_array) {
+                    return validate_decoded_slice(&set.items, Some(raw_items), walk, owner, config, ctx, validation)
+                        .await;
                 }
-                None => indexed_entries(items),
-            },
+                match raw.and_then(sorted_list_entries) {
+                    Some(raw_entries) => set
+                        .items
+                        .iter()
+                        .zip(raw_entries)
+                        .map(|(value, (key, raw))| (key, value, Some(raw)))
+                        .collect(),
+                    None => {
+                        return validate_decoded_slice(&set.items, None, walk, owner, config, ctx, validation).await;
+                    }
+                }
+            }
+            Decoded::List(items) => {
+                if let Some(raw_items) = raw.and_then(InputValue::as_array) {
+                    return validate_decoded_slice(items, Some(raw_items), walk, owner, config, ctx, validation).await;
+                }
+                match raw.and_then(list_entries) {
+                    // Keep the submitted order of a sparse object such as `{"7": .., "2": ..}`, pairing each
+                    // entry with the item its index sorts to.
+                    Some(raw_entries) => {
+                        let mut by_index: Vec<usize> = (0..raw_entries.len()).collect();
+                        by_index.sort_by_key(|&at| raw_entries[at].0.parse::<usize>().unwrap_or(usize::MAX));
+                        let mut item_at = vec![0; raw_entries.len()];
+                        for (item, submitted) in by_index.into_iter().enumerate() {
+                            item_at[submitted] = item;
+                        }
+                        raw_entries
+                            .into_iter()
+                            .zip(item_at)
+                            .filter_map(|((key, raw), item)| Some((key, items.get(item)?, Some(raw))))
+                            .collect()
+                    }
+                    None => {
+                        return validate_decoded_slice(items, None, walk, owner, config, ctx, validation).await;
+                    }
+                }
+            }
             _ => return Ok(()),
         };
 
@@ -2090,12 +2100,43 @@ fn validate_decoded_children<'a>(
     })
 }
 
-fn indexed_entries<'a, 'd>(items: &'a [Decoded<'d>]) -> Vec<(String, &'a Decoded<'d>, Option<&'a InputValue>)> {
-    items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| (index.to_string(), item, None))
-        .collect()
+async fn validate_decoded_slice<'a>(
+    items: &'a [Decoded<'a>],
+    raw_items: Option<&'a [InputValue]>,
+    walk: &'a mut WalkPath,
+    owner: Owner<'a>,
+    config: ChildConfig<'a>,
+    ctx: &'a ValidateContext<'a>,
+    validation: &'a mut Validation,
+) -> crate::Result<()> {
+    let has_presentation = config.item_presentation.label.is_some() || config.item_presentation.invalid.is_some();
+    if config.each_rules.is_none()
+        && ctx.failed_paths.is_empty()
+        && !has_presentation
+        && !items.iter().any(|item| {
+            matches!(
+                item,
+                Decoded::Struct(_) | Decoded::List(_) | Decoded::Set(_) | Decoded::Map(_) | Decoded::Raw(_)
+            )
+        })
+    {
+        return Ok(());
+    }
+
+    for (index, value) in items.iter().enumerate() {
+        if validation.errors.is_full() {
+            return Ok(());
+        }
+        let raw = raw_items.and_then(|slice| slice.get(index));
+        let prev_len = walk.push_owned(index.to_string());
+        if has_presentation {
+            validation.remember_presentation(walk.dotted(), config.item_presentation);
+        }
+        let result = validate_decoded_entry(value, raw, walk, owner, config, ctx, validation).await;
+        walk.pop(prev_len);
+        result?;
+    }
+    Ok(())
 }
 
 fn validate_decoded_entry<'a>(
@@ -2213,19 +2254,19 @@ impl Schema {
                     return Ok(());
                 }
                 Self::Object(rules) => {
-                    match value {
-                        InputValue::Object(object) => {
+                    match value.as_object() {
+                        Some(object) => {
                             rules
                                 .validate_decoded_object(None, object, walk, ctx, validation)
                                 .await?;
                         }
-                        _ => reject_once(validation, walk.dotted(), &shape_message(value), config.presentation),
+                        None => reject_once(validation, walk.dotted(), &shape_message(value), config.presentation),
                     }
                     return Ok(());
                 }
                 Self::List(inner) | Self::Map(inner) => {
-                    let entries = match value {
-                        InputValue::Object(items) if matches!(self, Self::Map(_)) => Some(object_entries(items)),
+                    let entries = match value.kind() {
+                        InputKind::Object(items) if matches!(self, Self::Map(_)) => Some(object_entries(items)),
                         _ if matches!(self, Self::List(_)) => list_entries(value),
                         _ => None,
                     };
@@ -2289,27 +2330,31 @@ impl Schema {
                     inner.collect_password_paths(value, segments, paths);
                 }
             }
-            Self::Object(rules) => match value {
-                InputValue::Object(object) => rules.collect_password_paths(object, segments, paths),
-                _ if self.contains_password() => paths.push(segments.clone()),
-                _ => {}
+            Self::Object(rules) => match value.as_object() {
+                Some(object) => rules.collect_password_paths(object, segments, paths),
+                None if self.contains_password() => paths.push(segments.clone()),
+                None => {}
             },
             Self::List(inner) | Self::Map(inner) => {
-                let entries = match value {
-                    InputValue::Array(items) if matches!(self, Self::List(_)) => Some(array_entries(items)),
-                    InputValue::Object(items) => Some(object_entries(items)),
-                    _ => None,
-                };
-                match entries {
-                    Some(entries) => {
-                        for (key, item) in entries {
-                            segments.push(key);
+                if !inner.contains_password() {
+                    return;
+                }
+                match value.kind() {
+                    InputKind::Array(items) if matches!(self, Self::List(_)) => {
+                        for (index, item) in items.iter().enumerate() {
+                            segments.push(index.to_string());
                             inner.collect_password_paths(item, segments, paths);
                             segments.pop();
                         }
                     }
-                    None if inner.contains_password() => paths.push(segments.clone()),
-                    None => {}
+                    InputKind::Object(items) => {
+                        for (key, item) in items {
+                            segments.push(key.clone());
+                            inner.collect_password_paths(item, segments, paths);
+                            segments.pop();
+                        }
+                    }
+                    _ => paths.push(segments.clone()),
                 }
             }
             Self::And(rules, inner) => {
@@ -2341,7 +2386,7 @@ impl Schema {
                 inner.resolve_submitted(value, path)
             }
             Self::Object(rules) => {
-                let InputValue::Object(object) = value else { return None };
+                let object = value.as_object()?;
                 rules.resolve_submitted(object, path)
             }
             Self::List(inner) => {
@@ -2357,7 +2402,7 @@ impl Schema {
             }
             Self::Map(inner) => {
                 let (key, tail) = split_segment(path);
-                let InputValue::Object(object) = value else { return None };
+                let object = value.as_object()?;
                 let item = object.get(key)?;
                 match tail {
                     None => Some((key.to_owned(), item)),
@@ -2387,7 +2432,7 @@ impl Schema {
                 inner.resolve_all_submitted(value, path, include_confirmations)
             }
             Self::Object(rules) => {
-                let InputValue::Object(object) = value else {
+                let Some(object) = value.as_object() else {
                     return Vec::new();
                 };
                 rules.resolve_all_submitted(object, path, include_confirmations)
@@ -2408,7 +2453,7 @@ impl Schema {
             }
             Self::Map(inner) => {
                 let (key, tail) = split_segment(path);
-                let InputValue::Object(object) = value else {
+                let Some(object) = value.as_object() else {
                     return Vec::new();
                 };
                 match tail {
@@ -2602,8 +2647,8 @@ pub(super) fn is_list_index(key: &str) -> bool {
 /// sorted-index order for sparse numeric objects, returning `(submitted_key, value)`.
 fn list_item<'a>(value: &'a InputValue, index: &str) -> Option<(String, &'a InputValue)> {
     let position = parse_list_index(index)?;
-    match value {
-        InputValue::Array(items) => items.get(position).map(|item| (index.to_owned(), item)),
+    match value.kind() {
+        InputKind::Array(items) => items.get(position).map(|item| (index.to_owned(), item)),
         _ => sorted_list_entries(value)?.into_iter().nth(position),
     }
 }
@@ -2611,18 +2656,18 @@ fn list_item<'a>(value: &'a InputValue, index: &str) -> Option<(String, &'a Inpu
 /// The entries that a list's item rules check: an array, or an object whose keys are all canonical
 /// list indexes, in submitted order.
 fn list_entries(value: &InputValue) -> Option<Vec<(String, &InputValue)>> {
-    match value {
-        InputValue::Array(items) => Some(array_entries(items)),
-        InputValue::Object(items) if items.keys().all(|key| is_list_index(key)) => Some(object_entries(items)),
+    match value.kind() {
+        InputKind::Array(items) => Some(array_entries(items)),
+        InputKind::Object(items) if items.keys().all(|key| is_list_index(key)) => Some(object_entries(items)),
         _ => None,
     }
 }
 
 /// The entries of a list or tuple sorted in the same numeric index order `typed::deserialize_seq` uses.
 pub(super) fn sorted_list_entries(value: &InputValue) -> Option<Vec<(String, &InputValue)>> {
-    match value {
-        InputValue::Array(items) => Some(array_entries(items)),
-        InputValue::Object(items) if items.keys().all(|key| is_list_index(key)) => {
+    match value.kind() {
+        InputKind::Array(items) => Some(array_entries(items)),
+        InputKind::Object(items) if items.keys().all(|key| is_list_index(key)) => {
             let mut entries: Vec<_> = items.iter().collect();
             entries.sort_by_key(|(key, _)| key.parse::<usize>().unwrap_or(usize::MAX));
             Some(entries.into_iter().map(|(key, value)| (key.clone(), value)).collect())

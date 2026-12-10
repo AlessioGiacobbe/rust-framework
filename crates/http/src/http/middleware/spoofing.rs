@@ -62,9 +62,7 @@ async fn spoofed(request: &mut Request) -> Result<Option<Method>> {
     }
 
     let method = request
-        .input("_method")
-        .and_then(crate::http::input::InputValue::as_str)
-        .map(str::to_owned)
+        .top_level_string("_method")
         .or_else(|| request.query_param("_method"));
 
     Ok(method.as_deref().and_then(spoofable))

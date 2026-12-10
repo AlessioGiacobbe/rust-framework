@@ -393,12 +393,7 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
                 __laravel_raw: ::core::option::Option<&'__laravel_a ::laravel::validation::InputValue>,
                 __laravel_ctx: &::laravel::validation::__private::ProjectContext,
             ) -> ::laravel::validation::__private::Decoded<'__laravel_a> {
-                let __laravel_object = match __laravel_raw {
-                    ::core::option::Option::Some(::laravel::validation::InputValue::Object(__laravel_obj)) => {
-                        ::core::option::Option::Some(__laravel_obj)
-                    }
-                    _ => ::core::option::Option::None,
-                };
+                let __laravel_object = __laravel_raw.and_then(::laravel::validation::InputValue::as_object);
                 #project_body
             }
 

@@ -199,7 +199,7 @@ impl PendingStore<'_> {
 }
 
 /// Only [`Request::validate`](crate::http::Request::validate) and the extractors that call it can
-/// decode a file, directly from an [`InputValue::File`](super::input::InputValue::File) node.
+/// decode a file, directly from an [`InputValue`](super::input::InputValue) file node.
 impl<'de> serde::Deserialize<'de> for UploadedFile {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         struct FileVisitor;

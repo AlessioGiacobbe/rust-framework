@@ -63,7 +63,8 @@ pub struct Request {
     parts: Parts,
     body: SyncWrapper<Body>,
     loaded: Option<Loaded>,
-    input: Arc<InputObject>,
+    input: OnceLock<Arc<InputObject>>,
+    has_files: bool,
     conflicts: Vec<Vec<String>>,
     /// The exact path segments that validation found holding passwords.
     passwords: Mutex<Vec<Vec<String>>>,
@@ -135,8 +136,14 @@ impl BodyKind {
 
 #[derive(Debug, Clone)]
 enum Loaded {
-    Bytes { bytes: Bytes, json_key_bytes: usize },
-    Multipart { length: usize },
+    Bytes {
+        bytes: Bytes,
+        kind: BodyKind,
+        json_key_bytes: usize,
+    },
+    Multipart {
+        length: usize,
+    },
 }
 
 impl Loaded {
@@ -158,12 +165,18 @@ impl Loaded {
 #[derive(Clone)]
 struct LoadedInput {
     body: Loaded,
-    input: Arc<InputObject>,
+    input: Option<Arc<InputObject>>,
+    has_files: bool,
     conflicts: Vec<Vec<String>>,
 }
 
 pub(crate) fn has_loaded_input(extensions: &http::Extensions) -> bool {
     extensions.get::<LoadedInput>().is_some()
+}
+
+pub(crate) enum JsonBody<'a> {
+    Object(&'a InputObject),
+    Value(InputValue),
 }
 
 #[derive(Clone)]
@@ -175,10 +188,14 @@ impl Request {
     pub fn from_http(request: http::Request<Body>) -> Self {
         let (mut parts, body) = request.into_parts();
 
-        let (input, loaded, conflicts) = if let Some(loaded) = parts.extensions.remove::<LoadedInput>() {
-            (loaded.input, Some(loaded.body), loaded.conflicts)
+        let (input, loaded, has_files, conflicts) = if let Some(loaded) = parts.extensions.remove::<LoadedInput>() {
+            let cell = OnceLock::new();
+            if let Some(input) = loaded.input {
+                let _ = cell.set(input);
+            }
+            (cell, Some(loaded.body), loaded.has_files, loaded.conflicts)
         } else {
-            (Arc::clone(&NO_INPUT), None, Vec::new())
+            (OnceLock::new(), None, false, Vec::new())
         };
         let passwords = parts
             .extensions
@@ -190,6 +207,7 @@ impl Request {
             body: SyncWrapper::new(body),
             loaded,
             input,
+            has_files,
             conflicts,
             passwords: Mutex::new(passwords),
             encrypter: OnceLock::new(),
@@ -204,7 +222,7 @@ impl Request {
 
     fn redacted_input(&self) -> Map<String, Value> {
         let passwords = self.passwords.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let mut input = input::to_json_map(&self.input);
+        let mut input = input::to_json_map(self.input_tree());
         for name in PASSWORD_FIELDS {
             if let Some(value) = input.get_mut(name) {
                 *value = Value::from(REDACTED);
@@ -246,7 +264,8 @@ impl Request {
         self.publish_form_input();
     }
 
-    /// Publish the input, without its passwords, for a validation redirect to flash as old input.
+    /// Publish lazy accessors for `_form` and flashable old input so the body is only converted
+    /// to `serde_json::Map` when validation actually fails and flashes input.
     fn publish_form_input(&self) {
         let Some(context) = crate::context::Context::current() else {
             return;
@@ -254,7 +273,39 @@ impl Request {
         let Some(request) = context.request() else {
             return;
         };
-        request.set_form_input(self.form_input());
+        let passwords = self.passwords.lock().unwrap_or_else(PoisonError::into_inner).clone();
+
+        if let Some(input) = self.input.get() {
+            let for_form = Arc::clone(input);
+            let for_map = Arc::clone(input);
+            request.set_form_input(
+                move || for_form.get("_form").and_then(InputValue::as_str).map(str::to_owned),
+                move || form_input_from_object(&for_map, &passwords),
+            );
+            return;
+        }
+
+        if let Some(Loaded::Bytes {
+            bytes,
+            kind: BodyKind::Json,
+            ..
+        }) = &self.loaded
+        {
+            let transforms = Transforms::of(&self.parts.extensions).cloned();
+            let form_bytes = bytes.clone();
+            let form_transforms = transforms.clone();
+            let map_bytes = bytes.clone();
+            request.set_form_input(
+                move || top_level_json_string(&form_bytes, "_form", form_transforms.as_ref()),
+                move || {
+                    if map_bytes.is_empty() || !bytes_starts_with_object(&map_bytes) {
+                        return Arc::default();
+                    }
+                    let object = materialize_json_object(&map_bytes, transforms.as_ref());
+                    form_input_from_object(&object, &passwords)
+                },
+            );
+        }
     }
 
     /// The input without uploaded files or the [`Password`](crate::hash::Password) fields that
@@ -262,11 +313,7 @@ impl Request {
     /// flashed as old input.
     pub(crate) fn form_input(&self) -> Arc<Map<String, Value>> {
         let passwords = self.passwords.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let mut input = input::to_json_map(&self.input);
-        for path in &passwords {
-            input::forget_segments(&mut input, path);
-        }
-        Arc::new(input)
+        form_input_from_object(self.input_tree(), &passwords)
     }
 
     /// Unwrap into a request from the `http` crate. Input already read from the body stays with
@@ -285,7 +332,8 @@ impl Request {
                 };
                 self.parts.extensions.insert(LoadedInput {
                     body: loaded,
-                    input: self.input,
+                    input: self.input.into_inner(),
+                    has_files: self.has_files,
                     conflicts: self.conflicts,
                 });
                 replayed
@@ -366,14 +414,19 @@ impl Request {
             let server = &config_of(&self.parts.extensions).server;
             let text_limit = limits::max_in_memory(&self.parts.extensions).unwrap_or(usize::MAX);
             let (body, files, length) = upload::read(body, &content_type, limit, text_limit, server).await?;
-            self.merge_body_input(input::from_json_map(body));
+            let mut input = input::from_json_map(body);
+            if let Some(transforms) = Transforms::of(&self.parts.extensions) {
+                transforms.apply_input(&mut input);
+            }
             if !files.is_empty() {
-                let input = Arc::make_mut(&mut self.input);
+                self.has_files = true;
                 for (segments, file) in files {
-                    input::insert_file(input, &segments, file, &mut self.conflicts);
+                    input::insert_file(&mut input, &segments, file, &mut self.conflicts);
                 }
             }
+            self.set_input(input);
             self.loaded = Some(Loaded::Multipart { length });
+            self.publish_form_input();
             return Ok(());
         }
 
@@ -387,22 +440,45 @@ impl Request {
             }
         })?;
 
-        let max_fields = config_of(&self.parts.extensions).server.max_input_vars;
-        let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
-        let (body, json_key_bytes) = body_input(kind, &bytes, max_fields, max_key_bytes)?;
+        let json_key_bytes = match kind {
+            BodyKind::Json if !bytes.is_empty() => {
+                let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
+                validate_json_body(&bytes, max_key_bytes)?
+            }
+            BodyKind::Form => {
+                let max_fields = config_of(&self.parts.extensions).server.max_input_vars;
+                let form = input::parse_form_body(&bytes, max_fields)?;
+                let mut input = input::from_json_map(form);
+                if let Some(transforms) = Transforms::of(&self.parts.extensions) {
+                    transforms.apply_input(&mut input);
+                }
+                self.set_input(input);
+                0
+            }
+            _ => {
+                self.set_input(InputObject::new());
+                0
+            }
+        };
 
-        self.merge_body_input(body);
-        self.loaded = Some(Loaded::Bytes { bytes, json_key_bytes });
+        self.loaded = Some(Loaded::Bytes {
+            bytes,
+            kind,
+            json_key_bytes,
+        });
+        self.publish_form_input();
         Ok(())
     }
 
-    fn merge_body_input(&mut self, mut body: InputObject) {
-        if let Some(transforms) = Transforms::of(&self.parts.extensions) {
-            transforms.apply_input(&mut body);
-        }
-
-        Arc::make_mut(&mut self.input).extend(body);
-        self.publish_form_input();
+    fn set_input(&mut self, body: InputObject) {
+        let arc = if body.is_empty() {
+            Arc::clone(&NO_INPUT)
+        } else {
+            Arc::new(body)
+        };
+        let cell = OnceLock::new();
+        let _ = cell.set(arc);
+        self.input = cell;
     }
 
     /// Transform the input now, and any body input read later, without reading the body first.
@@ -433,15 +509,22 @@ impl Request {
     }
 
     pub(crate) fn add_transform(&mut self, transform: input::Transform) {
-        if !self.input.is_empty() {
-            transform.apply_input(Arc::make_mut(&mut self.input));
-            self.publish_form_input();
+        let mut applied = false;
+        if let Some(input) = self.input.get_mut()
+            && !input.is_empty()
+        {
+            transform.apply_input(Arc::make_mut(input));
+            applied = true;
         }
 
         self.parts
             .extensions
             .get_or_insert_default::<Transforms>()
             .push(transform);
+
+        if applied || (self.loaded.is_some() && self.input.get().is_none()) {
+            self.publish_form_input();
+        }
     }
 
     /// The request method.
@@ -770,9 +853,11 @@ impl Request {
     }
 
     /// The body as JSON, whatever its shape, with the request's input transforms applied.
-    pub(crate) fn json_body(&self) -> Result<InputValue> {
-        let bytes = match &self.loaded {
-            Some(Loaded::Bytes { bytes, .. }) => bytes,
+    /// Reuses an already-materialized JSON object tree when available; otherwise parses once into
+    /// a temporary [`InputValue`] so callers like `Json<T>` never hold two copies in memory.
+    pub(crate) fn json_body(&self) -> Result<JsonBody<'_>> {
+        let (bytes, kind) = match &self.loaded {
+            Some(Loaded::Bytes { bytes, kind, .. }) => (bytes, *kind),
             Some(Loaded::Multipart { .. }) => {
                 return Err(crate::abort_with(
                     StatusCode::BAD_REQUEST,
@@ -786,18 +871,50 @@ impl Request {
             }
         };
 
+        if kind == BodyKind::Json
+            && bytes_starts_with_object(bytes)
+            && let Some(input) = self.input.get()
+        {
+            return Ok(JsonBody::Object(input));
+        }
+
         let max_key_bytes = limits::max_json_key_bytes(&self.parts.extensions);
         let (mut value, _) = parse_json_body(bytes, max_key_bytes)?;
         if let Some(transforms) = Transforms::of(&self.parts.extensions) {
             transforms.apply_value(&mut value);
         }
 
-        Ok(value)
+        Ok(JsonBody::Value(value))
     }
 
-    /// All body input, including uploaded files.
+    /// All body input, including uploaded files. For a JSON object body, parses on first access
+    /// and caches the resulting tree.
     pub(crate) fn input_tree(&self) -> &InputObject {
-        &self.input
+        if let Some(input) = self.input.get() {
+            return input;
+        }
+        let Some(Loaded::Bytes {
+            bytes,
+            kind: BodyKind::Json,
+            ..
+        }) = &self.loaded
+        else {
+            return &NO_INPUT;
+        };
+        if bytes.is_empty() || !bytes_starts_with_object(bytes) {
+            return self.input.get_or_init(|| Arc::clone(&NO_INPUT));
+        }
+        let input = self.input.get_or_init(|| {
+            let transforms = Transforms::of(&self.parts.extensions);
+            Arc::new(materialize_json_object(bytes, transforms))
+        });
+        self.publish_form_input();
+        input
+    }
+
+    /// Whether any uploaded files were inserted into this request's input tree.
+    pub(crate) const fn has_files(&self) -> bool {
+        self.has_files
     }
 
     /// The exact segment paths where an upload collided with another value or upload.
@@ -807,12 +924,39 @@ impl Request {
 
     /// All non-file body input, as an [`InputObject`], for unvalidated [`parse`](Self::parse).
     pub(crate) fn non_file_input(&self) -> InputObject {
-        input::without_files(&self.input)
+        input::without_files(self.input_tree())
+    }
+
+    /// Reads a top-level string field without materializing the full JSON input tree when possible.
+    pub(crate) fn top_level_string(&self, name: &str) -> Option<String> {
+        if let Some(input) = self.input.get() {
+            return input.get(name).and_then(InputValue::as_str).map(str::to_owned);
+        }
+        let Some(Loaded::Bytes {
+            bytes,
+            kind: BodyKind::Json,
+            ..
+        }) = &self.loaded
+        else {
+            return None;
+        };
+        if bytes.is_empty() || !bytes_starts_with_object(bytes) {
+            return None;
+        }
+        let transforms = Transforms::of(&self.parts.extensions);
+        if transforms.is_some_and(Transforms::has_object_transforms) {
+            return self
+                .input_tree()
+                .get(name)
+                .and_then(InputValue::as_str)
+                .map(str::to_owned);
+        }
+        top_level_json_string(bytes, name, transforms)
     }
 
     /// A body input value by its dot-notation path.
     pub(crate) fn input(&self, path: &str) -> Option<&InputValue> {
-        input::get_input(&self.input, path)
+        input::get_input(self.input_tree(), path)
     }
 
     /// The last value of a raw query parameter by exact key name.
@@ -843,19 +987,53 @@ impl<S: Send + Sync> FromRequest<S> for Request {
     }
 }
 
-fn body_input(
-    kind: BodyKind,
-    bytes: &[u8],
-    max_fields: usize,
-    max_key_bytes: Option<usize>,
-) -> Result<(InputObject, usize)> {
-    match kind {
-        BodyKind::Json if !bytes.is_empty() => match parse_json_body(bytes, max_key_bytes)? {
-            (InputValue::Object(object), key_bytes) => Ok((object, key_bytes)),
-            (_, key_bytes) => Ok((InputObject::new(), key_bytes)),
-        },
-        BodyKind::Form => input::parse_form_body(bytes, max_fields).map(|form| (input::from_json_map(form), 0)),
-        _ => Ok((InputObject::new(), 0)),
+fn form_input_from_object(object: &InputObject, passwords: &[Vec<String>]) -> Arc<Map<String, Value>> {
+    let mut input = input::to_json_map(object);
+    for path in passwords {
+        input::forget_segments(&mut input, path);
+    }
+    Arc::new(input)
+}
+
+fn bytes_starts_with_object(bytes: &[u8]) -> bool {
+    bytes.iter().find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) == Some(&b'{')
+}
+
+/// Validates a JSON body's UTF-8, syntax, nesting depth, and cumulative key-byte budget without
+/// allocating an [`InputValue`] tree.
+fn validate_json_body(bytes: &[u8], max_key_bytes: Option<usize>) -> Result<usize> {
+    let text = std::str::from_utf8(bytes).map_err(|error| input::invalid_json(&error))?;
+    let raw: &serde_json::value::RawValue = serde_json::from_str(text).map_err(|error| input::invalid_json(&error))?;
+    input::validate_raw_json(raw, max_key_bytes)
+}
+
+/// Materializes a previously validated JSON object body into an [`InputObject`] with transforms.
+fn materialize_json_object(bytes: &[u8], transforms: Option<&Transforms>) -> InputObject {
+    let Ok((value, _)) = parse_json_body(bytes, None) else {
+        return InputObject::new();
+    };
+    let Some(mut object) = value.into_object() else {
+        return InputObject::new();
+    };
+    if let Some(transforms) = transforms {
+        transforms.apply_input(&mut object);
+    }
+    object
+}
+
+fn top_level_json_string(bytes: &[u8], name: &str, transforms: Option<&Transforms>) -> Option<String> {
+    if bytes.is_empty() || !bytes_starts_with_object(bytes) {
+        return None;
+    }
+    if transforms.is_some_and(Transforms::has_object_transforms) {
+        let object = materialize_json_object(bytes, transforms);
+        return object.get(name).and_then(InputValue::as_str).map(str::to_owned);
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let value = input::extract_top_level_string(text, name)?;
+    match transforms {
+        Some(transforms) => transforms.apply_top_level_string(name, value),
+        None => Some(value),
     }
 }
 
@@ -868,14 +1046,27 @@ fn parse_json_body(bytes: &[u8], max_key_bytes: Option<usize>) -> Result<(InputV
 
 async fn read_body(body: Body, limit: usize) -> std::result::Result<Bytes, axum::Error> {
     let mut body = http_body_util::Limited::new(body, limit);
-    let mut bytes = bytes::BytesMut::new();
+    let mut first: Option<Bytes> = None;
+    let mut combined: Option<bytes::BytesMut> = None;
     while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
         if let Ok(data) = frame.map_err(axum::Error::new)?.into_data() {
-            bytes.extend_from_slice(&data);
+            if data.is_empty() {
+                continue;
+            }
+            if let Some(buf) = combined.as_mut() {
+                buf.extend_from_slice(&data);
+            } else if let Some(prev) = first.take() {
+                let mut buf = bytes::BytesMut::with_capacity(prev.len() + data.len());
+                buf.extend_from_slice(&prev);
+                buf.extend_from_slice(&data);
+                combined = Some(buf);
+            } else {
+                first = Some(data);
+            }
         }
     }
 
-    Ok(bytes.freeze())
+    Ok(combined.map_or_else(|| first.unwrap_or_default(), bytes::BytesMut::freeze))
 }
 
 pub(crate) fn is_over_limit(error: &(dyn StdError + 'static)) -> bool {

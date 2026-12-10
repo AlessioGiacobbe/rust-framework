@@ -5,8 +5,8 @@ use super::decoded::{Decoded, ProjectContext, ValidationMode};
 use super::invalid_input::submitted_form;
 use super::{FromInput, QueryInput, ValidatesRequest, ValidationError, strip_failed_lenient, typed};
 use crate::error::{Error, Result};
-use crate::http::input::{InputObject, InputValue};
-use crate::http::request::BodyKind;
+use crate::http::input::{InputKind, InputObject, InputValue};
+use crate::http::request::{BodyKind, JsonBody};
 use crate::http::{Json, Request};
 use axum::body::Body;
 use axum::extract::FromRequest;
@@ -32,12 +32,22 @@ impl Request {
     /// `422` error that names the field when the body doesn't fit the type. In middleware that
     /// hasn't read the body with [`load_input`](Self::load_input), returns a `500` error.
     pub fn json<T: FromInput>(&self) -> Result<T> {
-        let value = self.json_body()?;
-        let (decoded, passwords) = typed::deserialize_passwords::<T>(&value);
-        let passwords = match &value {
-            InputValue::Object(object) => expand_password_confirmations(object, passwords),
-            _ => passwords,
+        let body = self.json_body()?;
+        let (decoded, passwords) = match &body {
+            JsonBody::Object(object) => {
+                let (decoded, passwords) = typed::deserialize_input_passwords::<T>(object);
+                (decoded, expand_password_confirmations(object, passwords))
+            }
+            JsonBody::Value(value) => {
+                let (decoded, passwords) = typed::deserialize_passwords::<T>(value);
+                let passwords = match value.as_object() {
+                    Some(object) => expand_password_confirmations(object, passwords),
+                    None => passwords,
+                };
+                (decoded, passwords)
+            }
         };
+        drop(body);
         self.hide_passwords(passwords);
         let mut value = decoded.map_err(|invalid| Error::new(StatusCode::UNPROCESSABLE_ENTITY, invalid))?;
         value.transform();
@@ -167,9 +177,15 @@ impl Request {
     /// and messages (always keeping at least the first error). For input of more than about a
     /// thousand values, it names only the first missing fields.
     pub fn parse<T: FromInput>(&self) -> Result<T> {
-        let input = self.non_file_input();
-        let (decoded, passwords) = typed::deserialize_input_passwords::<T>(&input);
-        self.hide_passwords(expand_password_confirmations(&input, passwords));
+        let owned;
+        let input = if self.has_files() {
+            owned = self.non_file_input();
+            &owned
+        } else {
+            self.input_tree()
+        };
+        let (decoded, passwords) = typed::deserialize_input_passwords::<T>(input);
+        self.hide_passwords(expand_password_confirmations(input, passwords));
         let mut value = decoded.map_err(|invalid| Error::new(StatusCode::UNPROCESSABLE_ENTITY, invalid))?;
         value.transform();
         Ok(value)
@@ -314,10 +330,7 @@ fn object_at_segments<'a>(input: &'a InputObject, segments: &[String]) -> Option
     for segment in rest {
         current = step_input(current, segment)?;
     }
-    match current {
-        InputValue::Object(object) => Some(object),
-        _ => None,
-    }
+    current.as_object()
 }
 
 fn has_value_at_segments(mut value: &InputValue, segments: &[String]) -> bool {
@@ -331,9 +344,9 @@ fn has_value_at_segments(mut value: &InputValue, segments: &[String]) -> bool {
 }
 
 fn step_input<'a>(value: &'a InputValue, segment: &str) -> Option<&'a InputValue> {
-    match value {
-        InputValue::Object(object) => object.get(segment),
-        InputValue::Array(items) => segment.parse::<usize>().ok().and_then(|index| items.get(index)),
+    match value.kind() {
+        InputKind::Object(object) => object.get(segment),
+        InputKind::Array(items) => segment.parse::<usize>().ok().and_then(|index| items.get(index)),
         _ => None,
     }
 }

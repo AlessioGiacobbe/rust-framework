@@ -6,7 +6,6 @@ use subtle::ConstantTimeEq;
 use super::{Session, session_cookie};
 use crate::cookie::{decrypt_value, to_header};
 use crate::error::{Result, abort_with};
-use crate::http::input::InputValue;
 use crate::http::request::{BodyKind, within_body_timeout};
 use crate::http::{Middleware, Next};
 use crate::http::{Request, Response};
@@ -185,7 +184,7 @@ impl Middleware for PreventRequestForgery {
 }
 
 fn input_token(request: &Request) -> Option<String> {
-    request.input("_token").and_then(InputValue::as_str).map(str::to_owned)
+    request.top_level_string("_token")
 }
 
 fn xsrf_token(request: &Request) -> Result<Option<String>> {

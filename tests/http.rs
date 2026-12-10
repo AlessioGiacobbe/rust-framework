@@ -835,6 +835,70 @@ async fn json_key_budget_scales_with_limit_body() {
 }
 
 #[tokio::test]
+async fn lazy_json_input_validates_syntax_respects_object_transforms_and_tiny_limits() {
+    use laravel::http::middleware::LimitBody;
+    use laravel::http::{Middleware, Next, Request, Response};
+
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Payload {
+        title: String,
+    }
+
+    struct InjectTitle;
+
+    impl Middleware for InjectTitle {
+        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+            request.transform_input(|map| {
+                map.insert("title".into(), json!("injected"));
+            });
+            Ok(next.run(request).await)
+        }
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route
+                    .post("/tiny", |Json(body): Json<serde_json::Value>| async move {
+                        body.to_string()
+                    })
+                    .middleware(LimitBody::bytes(4));
+                route.post("/raw", |request: Request| async move {
+                    request.content().map_or(0, bytes::Bytes::len).to_string()
+                });
+                route
+                    .post(
+                        "/transformed",
+                        |Json(payload): Json<Payload>| async move { payload.title },
+                    )
+                    .middleware(InjectTitle);
+            });
+        })
+        .create();
+
+    app.post("/api/tiny")
+        .header("content-type", "application/json")
+        .body("{}")
+        .await
+        .assert_ok()
+        .assert_see("{}");
+
+    app.post("/api/raw")
+        .header("content-type", "application/json")
+        .body("{not json")
+        .await
+        .assert_status(400);
+
+    app.post("/api/transformed")
+        .header("content-type", "application/json")
+        .body("{}")
+        .await
+        .assert_ok()
+        .assert_see("injected");
+}
+
+#[tokio::test]
 async fn validation_and_decoding_cap_accumulated_error_bytes() {
     use std::collections::HashMap;
 
