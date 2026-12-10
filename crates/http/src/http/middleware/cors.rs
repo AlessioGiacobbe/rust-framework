@@ -49,10 +49,17 @@ enum OriginPolicy {
 
 impl OriginPolicy {
     /// Browsers refuse a wildcard origin alongside credentials, so with credentials, an allowed
-    /// origin of "any" mirrors the request's origin.
+    /// origin of "any" mirrors the request's origin. That lets any site make credentialed requests
+    /// and read the responses, so it's logged as a warning once, when the middleware is prepared.
     fn new(config: &Cors) -> Self {
         let origins = match &config.origins {
-            Allowed::Any if config.credentials => return Self::Mirror,
+            Allowed::Any if config.credentials => {
+                tracing::warn!(
+                    "the cors config allows any origin with credentials, so every origin is mirrored alongside \
+                     `Access-Control-Allow-Credentials: true`: list the trusted origins in `origins` or `origin_patterns`"
+                );
+                return Self::Mirror;
+            }
             Allowed::Any => return Self::Any,
             Allowed::Only(origins) => origins,
         };

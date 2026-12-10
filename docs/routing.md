@@ -721,6 +721,8 @@ fn cors() -> Cors {
 | `max_age` | How long browsers may cache a preflight's answer | none |
 | `credentials` | Whether requests may carry cookies | `false` |
 
+With `credentials`, list the origins you trust. Leaving `origins` as any mirrors each request's own origin alongside `Access-Control-Allow-Credentials: true`, which lets any site send a visitor's cookies to your API and read the response, so the application logs a warning.
+
 <a name="the-health-route"></a>
 ## The health route
 
