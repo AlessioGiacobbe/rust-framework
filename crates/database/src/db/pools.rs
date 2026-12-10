@@ -291,12 +291,8 @@ impl Pool {
                 break;
             };
 
-            if self.pg_checkout_savepoint && entry.needs_checkout_reset {
-                if entry.conn.execute_simple(CHECKOUT_RELEASE).await.is_err() {
-                    let _ = entry.conn.execute_simple(CHECKOUT_ROLLBACK).await;
-                }
-                let _ = entry.conn.execute_simple(CHECKOUT_SAVEPOINT).await;
-            } else if let Some(depth) = entry.pending_rollback_to {
+            // Roll back a dropped transaction before the checkout reset, whose release would keep its writes.
+            if let Some(depth) = entry.pending_rollback_to {
                 if depth == 0 {
                     // Roll back in place so closing doesn't destroy a private in-memory SQLite database.
                     let _ = entry.conn.execute_simple("ROLLBACK").await;
@@ -312,6 +308,13 @@ impl Pool {
                         continue;
                     }
                 }
+            }
+
+            if self.pg_checkout_savepoint && entry.needs_checkout_reset {
+                if entry.conn.execute_simple(CHECKOUT_RELEASE).await.is_err() {
+                    let _ = entry.conn.execute_simple(CHECKOUT_ROLLBACK).await;
+                }
+                let _ = entry.conn.execute_simple(CHECKOUT_SAVEPOINT).await;
             }
 
             if !self.test_pinned && entry.idle_since.elapsed(now) > self.ping_idle_after {

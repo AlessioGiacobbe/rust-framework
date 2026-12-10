@@ -377,6 +377,30 @@ fn postgres_pinned_connection_reports_stale_plan_instead_of_aborted_transaction(
 }
 
 #[cfg(feature = "database-postgres")]
+#[test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+fn postgres_pinned_connection_rolls_back_a_dropped_transaction() -> laravel::Result<()> {
+    let (server, name) = disposable(&std::env::var("LARAVEL_TEST_POSTGRES_URL")?, "dropped");
+    let url = format!("{server}/{name}");
+
+    let ran = test(async || {
+        let app = application(&url, users());
+        let mut transaction = database(&app).await?.begin().await?;
+        transaction
+            .query("INSERT INTO users (email) VALUES ('taylor@laravel.com')")
+            .insert()
+            .await?;
+        drop(transaction);
+
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users").await?, 0);
+        Ok(())
+    });
+
+    drop_postgres_slots(&server, &name)?;
+    ran
+}
+
+#[cfg(feature = "database-postgres")]
 laravel::db::migrations!(fn cache = "tests/fixtures/migrations/cache");
 
 #[cfg(feature = "database-postgres")]
