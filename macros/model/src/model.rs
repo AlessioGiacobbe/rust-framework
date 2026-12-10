@@ -731,7 +731,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// transaction. `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
             #vis fn first_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+                condition: impl ::core::convert::Into<::laravel::db::Condition>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__first_or_create(condition, values)
@@ -747,7 +747,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
             #vis fn update_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+                condition: impl ::core::convert::Into<::laravel::db::Condition>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__update_or_create(condition, values)

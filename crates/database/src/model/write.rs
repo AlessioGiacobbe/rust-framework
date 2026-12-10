@@ -17,7 +17,7 @@ use super::update::Updates;
 use super::{Column, ColumnsOf, Model};
 use crate::Result;
 use crate::auth::RememberToken;
-use crate::db::{Builder, Condition, IntoCondition, IntoExpr, Values};
+use crate::db::{Builder, Condition, IntoExpr, Values};
 use crate::hash::{Password, PasswordHash};
 use crate::numeric::Decimal;
 use crate::time::{Timestamp, ZonedDateTime};
@@ -550,8 +550,8 @@ pub fn __refresh<M: Model>(model: &M) -> impl Future<Output = Result<M>> + Send 
 
 #[doc(hidden)]
 #[track_caller]
-pub fn __first_or_create<M: Model>(condition: impl IntoCondition, values: impl IntoCreate<M>) -> FindOrCreate<M> {
-    let (create, query) = find_or_create(condition, values, Location::caller());
+pub fn __first_or_create<M: Model>(condition: impl Into<Condition>, values: impl IntoCreate<M>) -> FindOrCreate<M> {
+    let (create, query) = find_or_create(condition.into(), values, Location::caller());
     let existing = query.first();
     FindOrCreate(Box::pin(async move {
         match existing.await? {
@@ -563,8 +563,8 @@ pub fn __first_or_create<M: Model>(condition: impl IntoCondition, values: impl I
 
 #[doc(hidden)]
 #[track_caller]
-pub fn __update_or_create<M: Model>(condition: impl IntoCondition, values: impl IntoCreate<M>) -> FindOrCreate<M> {
-    let (create, query) = find_or_create(condition, values, Location::caller());
+pub fn __update_or_create<M: Model>(condition: impl Into<Condition>, values: impl IntoCreate<M>) -> FindOrCreate<M> {
+    let (create, query) = find_or_create(condition.into(), values, Location::caller());
     let existing = query.first();
     FindOrCreate(Box::pin(async move {
         if let Some(mut model) = existing.await? {
@@ -588,14 +588,13 @@ pub fn __update_or_create<M: Model>(condition: impl IntoCondition, values: impl 
 /// Returns the create that a find-or-create runs when `condition` matches no row, starting from
 /// the condition's equalities, and the query that looks the row up on the writer connection.
 fn find_or_create<M: Model>(
-    condition: impl IntoCondition,
+    condition: Condition,
     values: impl IntoCreate<M>,
     location: &'static Location<'static>,
 ) -> (CreateBuilder<M>, Builder<M>) {
-    let condition = condition.into_condition();
     let create = values
         .__into_create(location)
-        .with_attributes(attributes(condition.as_ref()));
+        .with_attributes(attributes(Some(&condition)));
     let query = __query::<M>()
         .called_at(location)
         .use_write_connection()
@@ -608,6 +607,24 @@ fn find_or_create<M: Model>(
 ///
 /// Await it to get the model, or call [`found_or_created`](Self::found_or_created) to also learn
 /// whether the call inserted the row.
+///
+/// Both methods require a lookup condition, so passing an optional condition doesn't compile:
+///
+/// ```compile_fail,E0277
+/// # use laravel::model::{create, model};
+/// # #[model] pub struct User { pub id: i64, pub name: String }
+/// # async fn example(id: Option<i64>, name: String) -> laravel::Result<()> {
+/// let _ = User::update_or_create(id.map(|id| User::id.eq(id)), create!(User { name })).await?;
+/// # Ok(()) }
+/// ```
+///
+/// ```compile_fail,E0277
+/// # use laravel::model::{create, model};
+/// # #[model] pub struct User { pub id: i64, pub name: String }
+/// # async fn example(id: Option<i64>, name: String) -> laravel::Result<()> {
+/// let _ = User::first_or_create(id.map(|id| User::id.eq(id)), create!(User { name })).await?;
+/// # Ok(()) }
+/// ```
 #[must_use = "a find-or-create does nothing until it's awaited"]
 pub struct FindOrCreate<M>(BoxFuture<'static, Result<FoundOrCreated<M>>>);
 
