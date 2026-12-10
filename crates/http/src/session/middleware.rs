@@ -222,15 +222,14 @@ impl Backend {
 }
 
 fn ensure_cookie_is_encrypted(request: &Request, cookie: &str) -> Result<()> {
+    // A failure rather than an abort, so the message is logged for the developer but hidden from clients...
     match request.extension::<EncryptCookies>() {
-        None => crate::abort!(
-            500,
-            "the `cookie` session driver requires the EncryptCookies middleware"
-        ),
-        Some(cookies) if !cookies.encrypts(cookie) => crate::abort!(
-            500,
+        None => Err(crate::error::fail(
+            "the `cookie` session driver requires the EncryptCookies middleware",
+        )),
+        Some(cookies) if !cookies.encrypts(cookie) => Err(crate::error::fail(format!(
             "the `cookie` session driver requires the `{cookie}` cookie to be encrypted: remove it from `EncryptCookies::except`"
-        ),
+        ))),
         Some(_) => Ok(()),
     }
 }

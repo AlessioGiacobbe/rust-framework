@@ -261,6 +261,12 @@ async fn cookie_sessions_refuse_a_session_cookie_left_unencrypted() {
 
     response.assert_status(500);
     assert!(!response.text().contains("Admin"), "{}", response.text());
+    app.get("/show")
+        .header("accept", "application/json")
+        .header("cookie", &cookie)
+        .await
+        .assert_status(500)
+        .assert_exact_json(json!({ "message": "Server Error" }));
 }
 
 #[tokio::test]
