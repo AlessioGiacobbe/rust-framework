@@ -666,7 +666,12 @@ fn compile_host<B: BoundaryLayer>(
         for (path, &index) in by_path {
             let (order, route) = &routes.routes[index];
             let api = (route.group == Some(Group::Api)).then(|| identity(route));
-            if let Err(error) = tree.insert(path, super::dispatch::RouteMatch { order: *order, api }) {
+            let matched = super::dispatch::RouteMatch {
+                order: *order,
+                pattern: path.as_str().into(),
+                api,
+            };
+            if let Err(error) = tree.insert(path, matched) {
                 let problem = format!("`{}` ({}) can't be registered: {error}", route.uri, route.target);
                 if !problems.contains(&problem) {
                     problems.push(problem);

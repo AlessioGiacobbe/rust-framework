@@ -20,6 +20,41 @@ pub(super) struct HostRoutes {
     pub(super) fallback: MethodRouter,
 }
 
+impl HostRoutes {
+    fn match_method(&self, method: &Method, path: &str) -> Option<(usize, &axum::Router)> {
+        let lookup = |target: &Method| {
+            let entry = self.methods.iter().find(|entry| entry.method == *target)?;
+            let matched = entry.paths.at(path).ok()?;
+            Some((matched.value, &entry.router))
+        };
+
+        let found = lookup(method);
+        if *method != Method::HEAD {
+            return found.map(|(matched, router)| (matched.order, router));
+        }
+
+        // A `GET` route also answers `HEAD`, so compare both trees and keep `HEAD` on a tie...
+        let (matched, router) = match (found, lookup(&Method::GET)) {
+            (Some(head), Some(get)) if is_more_specific(&get.0.pattern, &head.0.pattern) => get,
+            (Some(head), _) => head,
+            (None, get) => get?,
+        };
+
+        Some((matched.order, router))
+    }
+}
+
+/// Whether `left` outranks `right` in `matchit` for a path both patterns match: static segments
+/// beat wildcards, longer static prefixes beat shorter ones, and `{param}` beats `{*catchall}`.
+fn is_more_specific(left: &str, right: &str) -> bool {
+    let rank = |segment: &str| match segment.find('{') {
+        None => (usize::MAX, true),
+        Some(prefix) => (prefix, !segment[prefix + 1..].starts_with('*')),
+    };
+
+    left.split('/').map(rank).gt(right.split('/').map(rank))
+}
+
 /// One method's routes, matched apart from other methods' so that a static path on one method
 /// can't hide a parameter on another.
 pub(super) struct MethodRoutes {
@@ -30,6 +65,8 @@ pub(super) struct MethodRoutes {
 
 pub(super) struct RouteMatch {
     pub(super) order: usize,
+    /// The path the route was registered with, such as `/posts/{post}`.
+    pub(super) pattern: Box<str>,
     /// The route, when it's an API route, so a `405` for its path renders as JSON.
     pub(super) api: Option<Arc<RouteIdentity>>,
 }
@@ -57,19 +94,10 @@ async fn dispatch(mut request: Request, routes: Arc<Vec<HostRoutes>>) -> Result<
 
     let mut selected = None;
     for (routes, params) in hosts() {
-        for entry in &routes.methods {
-            let head_as_get = if entry.method == method {
-                false
-            } else if method == Method::HEAD && entry.method == Method::GET {
-                true
-            } else {
-                continue;
-            };
-            if let Ok(matched) = entry.paths.at(path) {
-                let priority = (routes.domain.is_none(), head_as_get, matched.value.order);
-                if selected.as_ref().is_none_or(|(current, _, _)| priority < *current) {
-                    selected = Some((priority, &entry.router, params.clone()));
-                }
+        if let Some((order, router)) = routes.match_method(method, path) {
+            let priority = (routes.domain.is_none(), order);
+            if selected.as_ref().is_none_or(|(current, _, _)| priority < *current) {
+                selected = Some((priority, router, params));
             }
         }
     }
