@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::str::FromStr;
 
-use bigdecimal::{BigDecimal, ToPrimitive as _, Zero as _};
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive as _, Zero as _};
 use serde::de::{self, Deserialize, Deserializer, Visitor};
 use serde::ser::{Serialize, Serializer};
 
@@ -159,10 +159,11 @@ impl DecimalInternals for Decimal {
 }
 
 impl Decimal {
-    /// Returns a decimal rounded to `round_digits` fractional digits (half-even).
+    /// Returns a decimal rounded to `round_digits` fractional digits, with halves rounded away
+    /// from zero (2.5 → 3, -2.5 → -3).
     #[must_use]
     pub fn round(&self, round_digits: i64) -> Self {
-        Self(self.0.round(round_digits))
+        Self(self.0.with_scale_round(round_digits, RoundingMode::HalfUp))
     }
 
     /// Returns a decimal rescaled to `new_scale` fractional digits.
@@ -472,6 +473,27 @@ mod tests {
         let mut hasher = DefaultHasher::new();
         value.hash(&mut hasher);
         hasher.finish()
+    }
+
+    #[test]
+    fn round_rounds_halves_away_from_zero() {
+        let cases = [
+            ("2.5", 0, "3"),
+            ("-2.5", 0, "-3"),
+            ("3.5", 0, "4"),
+            ("1.005", 2, "1.01"),
+            ("1.004", 2, "1.00"),
+            ("19.995", 2, "20.00"),
+        ];
+
+        for (value, digits, expected) in cases {
+            let rounded = value.parse::<Decimal>().unwrap().round(digits);
+            assert_eq!(
+                rounded,
+                expected.parse::<Decimal>().unwrap(),
+                "{value} rounded to {digits} digits"
+            );
+        }
     }
 
     #[test]
