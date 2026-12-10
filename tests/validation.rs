@@ -5584,3 +5584,318 @@ mod decode_first_projection {
             .assert_invalid(&["title"]);
     }
 }
+
+#[tokio::test]
+async fn colliding_map_keys_reject_without_amplifying_stored_values() {
+    use std::collections::{BTreeMap, HashMap};
+
+    use laravel::numeric::Decimal;
+    use uuid::Uuid;
+
+    fn colliding_json_map(keys: impl IntoIterator<Item = String>, payload: &str) -> serde_json::Map<String, Value> {
+        let keys: Vec<String> = keys.into_iter().collect();
+        let last = keys.len().saturating_sub(1);
+        keys.into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, Value::String(if i == last { payload } else { "a" }.to_owned())))
+            .collect()
+    }
+
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct CollidingMaps {
+        uuids: HashMap<Uuid, String>,
+        decimals: BTreeMap<Decimal, String>,
+        #[validate(confirmed)]
+        confirmed_uuids: HashMap<Uuid, String>,
+        #[validate(contains("payload"))]
+        checked_uuids: HashMap<Uuid, String>,
+    }
+
+    let app = api_app(|route: &mut Router| {
+        route.post("/maps", |Valid(_): Valid<CollidingMaps>| async { "ok" });
+    });
+
+    let uuid = "abcdef01-abcd-4bcd-abcd-abcdefabcdef";
+    let uuid_variants = |n: usize| {
+        let letters: Vec<usize> = uuid
+            .bytes()
+            .enumerate()
+            .filter_map(|(i, b)| b.is_ascii_alphabetic().then_some(i))
+            .collect();
+        (0..n).map(move |mask| {
+            let mut bytes = uuid.as_bytes().to_vec();
+            for (bit, &pos) in letters.iter().enumerate() {
+                if bit < usize::BITS as usize && (mask >> bit) & 1 == 1 {
+                    bytes[pos] = bytes[pos].to_ascii_uppercase();
+                }
+            }
+            String::from_utf8(bytes).unwrap()
+        })
+    };
+    let dec_variants = (0..1_000).map(|i| format!("{}1", "0".repeat(i)));
+    let large = "x".repeat(256 * 1024);
+
+    app.post("/api/maps")
+        .json(json!({
+            "uuids": colliding_json_map(uuid_variants(1_000), &large),
+            "decimals": colliding_json_map(dec_variants, &large),
+            "confirmed_uuids": { (uuid): &large },
+            "confirmed_uuids_confirmation": colliding_json_map(uuid_variants(1_000), &large),
+            "checked_uuids": {
+                "550E8400-E29B-41D4-A716-446655440000": "ignored",
+                "550e8400-e29b-41d4-a716-446655440000": "payload",
+            },
+        }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["uuids", "decimals", "checked_uuids"]);
+
+    app.post("/api/maps")
+        .json(json!({
+            "uuids": { (uuid): "ok" },
+            "decimals": { "1.50": "ok" },
+            "confirmed_uuids": { (uuid): "ok" },
+            "confirmed_uuids_confirmation": { (uuid): "ok" },
+            "checked_uuids": { (uuid): "payload" },
+        }))
+        .await
+        .assert_ok();
+}
+
+#[tokio::test]
+async fn duplicate_set_items_walk_once_and_scrub_passwords() {
+    use std::collections::{BTreeMap, HashSet};
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use laravel::hash::Password;
+    use laravel::numeric::Decimal;
+    use laravel::validation::{Field, RuleError, ValidationRule};
+
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
+
+    struct CountCheck;
+
+    impl ValidationRule for CountCheck {
+        async fn validate(&self, _: &Field<'_>) -> Result<(), RuleError> {
+            CHECKS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    struct Item {
+        id: u64,
+        #[validate(alpha_num, CountCheck)]
+        body: String,
+        #[serde(default)]
+        tags: BTreeMap<Decimal, String>,
+    }
+
+    impl PartialEq for Item {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Eq for Item {}
+    impl Hash for Item {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct ItemSetForm {
+        items: HashSet<Item>,
+        #[serde(default)]
+        nums: HashSet<u32>,
+    }
+
+    #[derive(Deserialize, Validate)]
+    struct Account {
+        id: u64,
+        secret: Password,
+    }
+
+    impl PartialEq for Account {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Eq for Account {}
+    impl Hash for Account {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct SecretForm {
+        #[validate(required)]
+        label: String,
+        accounts: HashSet<Account>,
+    }
+
+    let app = session_app(|routing: &mut Routing| {
+        routing.api(|route: &mut Router| {
+            route.post("/items", |Valid(_): Valid<ItemSetForm>| async { "ok" });
+        });
+        routing.web(|route: &mut Router| {
+            route.post("/secrets", |Valid(_): Valid<SecretForm>| async { "ok" });
+            route.get("/old", |request: Request| async move {
+                let session = request.session()?;
+                Ok::<_, laravel::Error>(Json(session.get::<Value>("_old_input").unwrap_or(Value::Null)))
+            });
+        });
+    });
+
+    // Duplicate set items run child rules only once for the kept item.
+    let mut entries = vec![json!({ "id": 1, "body": "a".repeat(64 * 1024), "tags": { "1": "ok" } })];
+    entries.extend((0..1_000).map(|_| json!({ "id": 1, "body": "b", "tags": { "1": "a", "01": "b" } })));
+    CHECKS.store(0, Ordering::Relaxed);
+    app.post("/api/items")
+        .json(json!({ "items": entries }))
+        .await
+        .assert_ok();
+    assert_eq!(CHECKS.load(Ordering::Relaxed), 1);
+
+    // Colliding nested map in entry 0 fails only at items.0.tags, and failed primitives keep their indices.
+    let response = app
+        .post("/api/items")
+        .json(json!({
+            "items": [
+                { "id": 1, "body": "ok", "tags": { "1": "a", "01": "b" } },
+                { "id": 1, "body": "ok", "tags": { "1": "c" } },
+            ],
+            "nums": ["bad-1", "bad-2"],
+        }))
+        .await;
+    response
+        .assert_status(422)
+        .assert_invalid(&["items.0.tags", "nums.0", "nums.1"]);
+
+    // Passwords inside discarded duplicate set entries are still scrubbed from flashed old input.
+    let redirect = app
+        .post("/secrets")
+        .header("referer", "/form")
+        .header("accept", "text/html")
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "label": "",
+                "accounts": [
+                    { "id": 1, "secret": "DupSecretZero!" },
+                    { "id": 1, "secret": "DupSecretOne!" },
+                ],
+            })
+            .to_string(),
+        )
+        .await;
+    redirect.assert_status(302);
+    let old = app
+        .get("/old")
+        .with_cookies_from(&redirect)
+        .await
+        .assert_ok()
+        .json()
+        .to_string();
+    assert!(!old.contains("DupSecretZero!"));
+    assert!(!old.contains("DupSecretOne!"));
+}
+
+#[tokio::test]
+async fn transformed_sets_reject_entries_that_merge_during_transform() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use laravel::numeric::Decimal;
+
+    #[derive(Debug, Deserialize, Validate)]
+    struct Coded {
+        #[transform(lowercase)]
+        code: String,
+        #[validate(decimal(0, 2))]
+        price: Decimal,
+    }
+
+    impl PartialEq for Coded {
+        fn eq(&self, other: &Self) -> bool {
+            self.code == other.code
+        }
+    }
+    impl Eq for Coded {}
+    impl PartialOrd for Coded {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Coded {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.code.cmp(&other.code)
+        }
+    }
+
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct CodedForm {
+        items: BTreeSet<Coded>,
+    }
+
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct CompositeForm {
+        #[transform(lowercase)]
+        maps: BTreeSet<BTreeMap<Decimal, String>>,
+        #[transform(uppercase)]
+        regions: BTreeSet<String>,
+    }
+
+    let app = api_app(|route: &mut Router| {
+        route.post("/coded", |Valid(form): Valid<CodedForm>| async move {
+            Json(
+                form.items
+                    .into_iter()
+                    .map(|i| format!("{}={}", i.code, i.price))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        route.post("/composite", |Valid(form): Valid<CompositeForm>| async move {
+            Json(form.regions.into_iter().collect::<Vec<_>>())
+        });
+    });
+
+    // Distinct pre-transform entries ("a" vs "A") that merge on transform are rejected.
+    app.post("/api/coded")
+        .json(json!({ "items": [{ "code": "a", "price": "1.00" }, { "code": "A", "price": "9.999" }] }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["items"]);
+
+    // Identical pre-transform entries discard the duplicate at deserialize time.
+    app.post("/api/coded")
+        .json(json!({ "items": [{ "code": "a", "price": "1.00" }, { "code": "a", "price": "9.999" }] }))
+        .await
+        .assert_ok()
+        .assert_json(json!(["a=1.00"]));
+
+    app.post("/api/coded")
+        .json(json!({ "items": [{ "code": "A", "price": "9.999" }, { "code": "A", "price": "1.00" }] }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["items.0.price"]);
+
+    // Field-level #[transform] rejects composite merges while plain string sets still deduplicate.
+    app.post("/api/composite")
+        .json(json!({ "maps": [{ "1": "a" }, { "1": "A", "01": "A" }], "regions": ["us-east", "US-EAST"] }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["maps"]);
+
+    app.post("/api/composite")
+        .json(json!({ "maps": [{ "1": "a" }], "regions": ["us-east", "US-EAST"] }))
+        .await
+        .assert_ok()
+        .assert_json(json!(["US-EAST"]));
+}

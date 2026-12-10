@@ -2040,22 +2040,36 @@ fn validate_decoded_children<'a>(
                     .map(|(key, _, value)| (key.clone(), value, raw_object.and_then(|obj| obj.get(key))))
                     .collect()
             }
-            // A set projects one item per submitted entry in this order (see `project_set`).
+            // A set walks each distinct stored item once at its first submitted position, plus
+            // every submitted entry that failed to decode (see `project_set`).
             Decoded::Set(set) => {
-                if let Some(raw_items) = raw.and_then(InputValue::as_array) {
-                    return validate_decoded_slice(&set.items, Some(raw_items), walk, owner, config, ctx, validation)
-                        .await;
+                if set.has_colliding_items {
+                    reject_once(
+                        validation,
+                        walk.dotted(),
+                        &Message::rule("invalid"),
+                        config.presentation,
+                    );
+                    return Ok(());
                 }
-                match raw.and_then(sorted_list_entries) {
-                    Some(raw_entries) => set
-                        .items
+                if let Some(raw_items) = raw.and_then(InputValue::as_array) {
+                    set.walk
                         .iter()
-                        .zip(raw_entries)
-                        .map(|(value, (key, raw))| (key, value, Some(raw)))
-                        .collect(),
-                    None => {
-                        return validate_decoded_slice(&set.items, None, walk, owner, config, ctx, validation).await;
-                    }
+                        .filter_map(|&(pos, idx)| {
+                            Some((pos.to_string(), set.items.get(idx)?, Some(raw_items.get(pos)?)))
+                        })
+                        .collect()
+                } else if let Some(mut raw_entries) = raw.and_then(sorted_list_entries) {
+                    set.walk
+                        .iter()
+                        .filter_map(|&(pos, idx)| {
+                            let (key, raw_entry) = raw_entries.get_mut(pos)?;
+                            let value = set.items.get(idx)?;
+                            Some((std::mem::take(key), value, Some(*raw_entry)))
+                        })
+                        .collect()
+                } else {
+                    return validate_decoded_slice(&set.items, None, walk, owner, config, ctx, validation).await;
                 }
             }
             Decoded::List(items) => {

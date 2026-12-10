@@ -369,6 +369,10 @@ impl fmt::Debug for DecodedField<'_> {
 pub struct DecodedSet<'a> {
     pub len: usize,
     pub items: Vec<Decoded<'a>>,
+    /// `(submitted_position, item_index)` pairs to walk in submission order: the first submitted
+    /// occurrence of each stored item, plus every entry that failed to decode (`Decoded::Missing`).
+    pub(crate) walk: Vec<(usize, usize)>,
+    pub has_colliding_items: bool,
 }
 
 #[derive(Debug)]
@@ -999,12 +1003,20 @@ impl PartialEq for Decoded<'_> {
             (Self::List(a), Self::List(b)) => a == b,
             // Hash lookups keep comparing large sets and maps linear...
             (Self::Set(a), Self::Set(b)) => {
-                let items: HashSet<&Decoded<'_>> = b.items.iter().collect();
-                a.len == b.len && a.items.iter().all(|item| items.contains(item))
+                if a.len != b.len {
+                    return false;
+                }
+                let left: HashSet<&Decoded<'_>> = a.items.iter().collect();
+                let right: HashSet<&Decoded<'_>> = b.items.iter().collect();
+                left == right
             }
             (Self::Map(a), Self::Map(b)) => {
-                let entries: HashSet<(&Decoded<'_>, &Decoded<'_>)> = b.entries.iter().map(|(_, k, v)| (k, v)).collect();
-                a.len == b.len && a.entries.iter().all(|(_, k, v)| entries.contains(&(k, v)))
+                if a.len != b.len {
+                    return false;
+                }
+                let left: HashSet<(&Decoded<'_>, &Decoded<'_>)> = a.entries.iter().map(|(_, k, v)| (k, v)).collect();
+                let right: HashSet<(&Decoded<'_>, &Decoded<'_>)> = b.entries.iter().map(|(_, k, v)| (k, v)).collect();
+                left == right
             }
             _ => false,
         }
@@ -1467,11 +1479,10 @@ impl<T: Project> Project for Vec<T> {
     }
 }
 
-/// Projects a set with one item per submitted entry, in submission order, so each entry's rules
-/// see the stored item it decoded into. Decoding the entry again and looking it up with `get` keeps
-/// this linear in the number of entries. Without input, such as for a default, the items are the
-/// stored ones.
-fn project_set<'a, T: Project + DeserializeOwned + 'a>(
+/// Projects each distinct stored item once from its first submitted entry, plus a shared
+/// [`Decoded::Missing`] slot for entries that failed to decode. Rejects sets where distinct
+/// pre-transform entries merge during `transform` / `transform_text`.
+fn project_set<'a, T: Project + DeserializeOwned + Eq + 'a>(
     len: usize,
     stored: impl Iterator<Item = &'a T>,
     get: impl Fn(&T) -> Option<&'a T>,
@@ -1479,26 +1490,92 @@ fn project_set<'a, T: Project + DeserializeOwned + 'a>(
     ctx: &ProjectContext,
     mut project_item: impl FnMut(&'a T, Option<&'a InputValue>) -> Decoded<'a>,
 ) -> Decoded<'a> {
-    let items = match raw.and_then(sorted_list_entries) {
-        Some(entries) => entries
-            .into_iter()
-            .map(|(_, entry)| {
-                let transformed_entry = ctx.text_transform.map(|t| transform_input_value(entry, t));
-                let lookup_entry = transformed_entry.as_ref().unwrap_or(entry);
-                typed::deserialize_value::<T>(lookup_entry)
-                    .ok()
-                    .and_then(|mut item| {
-                        if T::HAS_TRANSFORM {
-                            item.transform();
-                        }
-                        get(&item)
-                    })
-                    .map_or(Decoded::Missing, |item| project_item(item, Some(entry)))
-            })
-            .collect(),
-        None => stored.map(|item| project_item(item, None)).collect(),
+    let entries: Vec<&'a InputValue> = if let Some(items) = raw.and_then(InputValue::as_array) {
+        items.iter().collect()
+    } else if let Some(list) = raw.and_then(sorted_list_entries) {
+        list.into_iter().map(|(_, entry)| entry).collect()
+    } else {
+        return Decoded::Set(Box::new(DecodedSet {
+            len,
+            items: stored.map(|item| project_item(item, None)).collect(),
+            walk: Vec::new(),
+            has_colliding_items: false,
+        }));
     };
-    Decoded::Set(Box::new(DecodedSet { len, items }))
+
+    let cap = len.min(entries.len());
+    let mut matched: Vec<(usize, Option<(&'a T, &'a InputValue)>)> = Vec::with_capacity(cap);
+    let mut seen: HashMap<*const T, (&'a InputValue, Option<Option<T>>)> = HashMap::with_capacity(cap);
+
+    for (pos, &entry) in entries.iter().enumerate() {
+        let transformed = ctx.text_transform.map(|t| transform_input_value(entry, t));
+        let stored_item = typed::deserialize_value::<T>(transformed.as_ref().unwrap_or(entry))
+            .ok()
+            .and_then(|mut item| {
+                if T::HAS_TRANSFORM {
+                    item.transform();
+                }
+                get(&item)
+            });
+
+        match stored_item {
+            Some(item) => match seen.entry(std::ptr::from_ref(item)) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    matched.push((pos, Some((item, entry))));
+                    slot.insert((entry, None));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let check_collision =
+                        T::HAS_TRANSFORM || (ctx.text_transform.is_some() && entry.as_str().is_none());
+                    if check_collision {
+                        let (first_entry, cached_first) = slot.get_mut();
+                        let first_pre =
+                            cached_first.get_or_insert_with(|| typed::deserialize_value::<T>(first_entry).ok());
+                        let current_pre = typed::deserialize_value::<T>(entry).ok();
+                        if let (Some(first), Some(current)) = (first_pre.as_ref(), current_pre.as_ref())
+                            && first != current
+                        {
+                            drop(seen);
+                            return Decoded::Set(Box::new(DecodedSet {
+                                len,
+                                items: stored.map(|item| project_item(item, None)).collect(),
+                                walk: Vec::new(),
+                                has_colliding_items: true,
+                            }));
+                        }
+                    }
+                }
+            },
+            None => matched.push((pos, None)),
+        }
+    }
+    drop(seen);
+
+    let mut items = Vec::with_capacity(cap);
+    let mut walk = Vec::with_capacity(matched.len());
+    let mut missing_index: Option<usize> = None;
+    for (pos, matched_item) in matched {
+        let idx = match matched_item {
+            Some((item, entry)) => {
+                let idx = items.len();
+                items.push(project_item(item, Some(entry)));
+                idx
+            }
+            None => *missing_index.get_or_insert_with(|| {
+                let idx = items.len();
+                items.push(Decoded::Missing);
+                idx
+            }),
+        };
+        walk.push((pos, idx));
+    }
+
+    Decoded::Set(Box::new(DecodedSet {
+        len,
+        items,
+        walk,
+        has_colliding_items: false,
+    }))
 }
 
 impl<T: Project + DeserializeOwned + Eq + Hash, S: BuildHasher> Project for HashSet<T, S> {
@@ -1588,9 +1665,23 @@ impl<T: Project + DeserializeOwned + Eq + Hash, S: BuildHasher> Project for Inde
     }
 }
 
+fn project_stored_map<'a, K: Project + 'a, V: 'a>(
+    iter: impl Iterator<Item = (&'a K, &'a V)>,
+    ctx: &ProjectContext,
+    mut project_val: impl FnMut(&'a V, Option<&'a InputValue>) -> Decoded<'a>,
+) -> Vec<(String, Decoded<'a>, Decoded<'a>)> {
+    iter.map(|(k_ref, v_ref)| {
+        let key = k_ref.project(None, ctx);
+        let key_str = key.numeric_or_text().map(Cow::into_owned).unwrap_or_default();
+        let value = project_val(v_ref, None);
+        (key_str, key, value)
+    })
+    .collect()
+}
+
 /// Projects a map keyed by the submitted keys that decode to one of its keys, in submitted order,
 /// or by its own keys for a default. Two submitted keys that decode to the same key (`1` and `01`)
-/// mark the map as having colliding keys.
+/// mark the map as having colliding keys before any stored value is projected more than once.
 fn project_map<'a, K: Project + DeserializeOwned + 'a, V: 'a>(
     len: usize,
     iter: impl Iterator<Item = (&'a K, &'a V)>,
@@ -1600,33 +1691,40 @@ fn project_map<'a, K: Project + DeserializeOwned + 'a, V: 'a>(
 ) -> Decoded<'a> {
     let ctx = ProjectContext::new(false);
     let Some(raw_map) = raw.and_then(InputValue::as_object) else {
-        let entries = iter
-            .map(|(k_ref, v_ref)| {
-                let key = k_ref.project(None, &ctx);
-                let key_str = key.numeric_or_text().map(Cow::into_owned).unwrap_or_default();
-                let value = project_val(v_ref, None);
-                (key_str, key, value)
-            })
-            .collect();
         return Decoded::Map(Box::new(DecodedMap {
             len,
-            entries,
+            entries: project_stored_map(iter, &ctx, project_val),
             has_colliding_keys: false,
         }));
     };
-    let mut entries = Vec::with_capacity(raw_map.len());
+    let cap = len.min(raw_map.len());
+    let mut seen: HashSet<*const K> = HashSet::with_capacity(cap);
+    let mut matched = Vec::with_capacity(cap);
     for (raw_key, raw_val) in raw_map {
         if let Ok(decoded_key) = typed::deserialize_key::<K>(raw_key)
             && let Some((k_ref, v_ref)) = get(&decoded_key)
         {
-            let value = project_val(v_ref, Some(raw_val));
-            entries.push((raw_key.clone(), k_ref.project(None, &ctx), value));
+            if !seen.insert(std::ptr::from_ref(k_ref)) {
+                return Decoded::Map(Box::new(DecodedMap {
+                    len,
+                    entries: project_stored_map(iter, &ctx, project_val),
+                    has_colliding_keys: true,
+                }));
+            }
+            matched.push((raw_key, k_ref, v_ref, raw_val));
         }
     }
+    let entries = matched
+        .into_iter()
+        .map(|(raw_key, k_ref, v_ref, raw_val)| {
+            let value = project_val(v_ref, Some(raw_val));
+            (raw_key.clone(), k_ref.project(None, &ctx), value)
+        })
+        .collect();
     Decoded::Map(Box::new(DecodedMap {
         len,
-        has_colliding_keys: entries.len() > len,
         entries,
+        has_colliding_keys: false,
     }))
 }
 
@@ -1774,5 +1872,225 @@ impl<'a> DecodedStructBuilder<'a> {
             rules: self.rules,
             fields: self.fields,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde::Deserialize;
+
+    use super::*;
+
+    struct CountedValue {
+        text: &'static str,
+        projections: Arc<AtomicUsize>,
+    }
+
+    impl Project for CountedValue {
+        fn project<'a>(&'a self, _raw: Option<&'a InputValue>, _ctx: &ProjectContext) -> Decoded<'a> {
+            self.projections.fetch_add(1, Ordering::Relaxed);
+            Decoded::String(self.text.into())
+        }
+    }
+
+    thread_local! {
+        static SET_PROJECTIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct KeyedItem {
+        code: String,
+        payload: String,
+    }
+
+    impl PartialEq for KeyedItem {
+        fn eq(&self, other: &Self) -> bool {
+            self.code == other.code
+        }
+    }
+    impl Eq for KeyedItem {}
+    impl PartialOrd for KeyedItem {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for KeyedItem {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.code.cmp(&other.code)
+        }
+    }
+    impl Hash for KeyedItem {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.code.hash(state);
+        }
+    }
+
+    impl Project for KeyedItem {
+        const HAS_TRANSFORM: bool = true;
+
+        fn project<'a>(&'a self, _raw: Option<&'a InputValue>, _ctx: &ProjectContext) -> Decoded<'a> {
+            SET_PROJECTIONS.with(|count| count.set(count.get() + 1));
+            Decoded::String(self.payload.as_str().into())
+        }
+
+        fn transform(&mut self) {
+            self.code = self.code.to_lowercase();
+        }
+    }
+
+    fn decoded_hash(value: &Decoded<'_>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn item_obj(code: &str, payload: &str) -> InputValue {
+        InputValue::object(InputObject::from_iter([
+            ("code".to_owned(), InputValue::string(code)),
+            ("payload".to_owned(), InputValue::string(payload)),
+        ]))
+    }
+
+    #[test]
+    fn project_map_projects_stored_values_once_and_detects_collisions() {
+        let ctx = ProjectContext::new(false);
+        let u1_lower = "550e8400-e29b-41d4-a716-446655440000";
+        let u1_upper = "550E8400-E29B-41D4-A716-446655440000";
+        let u2 = "660e8400-e29b-41d4-a716-446655440000";
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let map = HashMap::from([
+            (
+                u1_lower.parse::<uuid::Uuid>().unwrap(),
+                CountedValue {
+                    text: "first",
+                    projections: Arc::clone(&calls),
+                },
+            ),
+            (
+                u2.parse::<uuid::Uuid>().unwrap(),
+                CountedValue {
+                    text: "second",
+                    projections: Arc::clone(&calls),
+                },
+            ),
+        ]);
+
+        // Preserves submitted order when keys don't collide.
+        let ordered = InputValue::object(InputObject::from_iter([
+            (u2.to_owned(), InputValue::string("second")),
+            (u1_upper.to_owned(), InputValue::string("first")),
+        ]));
+        let Decoded::Map(projected) = map.project(Some(&ordered), &ctx) else {
+            panic!("expected Decoded::Map");
+        };
+        assert!(!projected.has_colliding_keys);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let keys: Vec<&str> = projected.entries.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(keys, vec![u2, u1_upper]);
+
+        // Colliding keys alongside an invalid key still detect the collision and project once.
+        calls.store(0, Ordering::Relaxed);
+        let mixed = InputValue::object(InputObject::from_iter([
+            ("not-a-uuid".to_owned(), InputValue::string("bad")),
+            (u1_lower.to_owned(), InputValue::string("a")),
+            (u1_upper.to_owned(), InputValue::string("b")),
+        ]));
+        let Decoded::Map(projected) = map.project(Some(&mixed), &ctx) else {
+            panic!("expected Decoded::Map");
+        };
+        assert!(projected.has_colliding_keys);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Many colliding decimal spellings project the single stored value exactly once.
+        let dec_calls = Arc::new(AtomicUsize::new(0));
+        let dec_map = HashMap::from([(
+            "1".parse::<crate::numeric::Decimal>().unwrap(),
+            CountedValue {
+                text: "big",
+                projections: Arc::clone(&dec_calls),
+            },
+        )]);
+        let raw_dec = InputValue::object(
+            (0..200)
+                .map(|i| (format!("{}1", "0".repeat(i)), InputValue::string("x")))
+                .collect(),
+        );
+        let projected = dec_map.project(Some(&raw_dec), &ctx);
+        assert_eq!(dec_calls.load(Ordering::Relaxed), 1);
+        let Decoded::Map(ref m) = projected else {
+            panic!("expected Decoded::Map");
+        };
+        assert!(m.has_colliding_keys);
+        let canonical = dec_map.project(None, &ctx);
+        assert_eq!(projected, canonical);
+        assert_eq!(decoded_hash(&projected), decoded_hash(&canonical));
+    }
+
+    #[test]
+    fn project_set_projects_stored_items_once_and_flags_transform_merges() {
+        let ctx = ProjectContext::new(false);
+
+        // Identical pre-transform duplicates + invalid entries share one Missing slot and project once.
+        let mut raw_entries = vec![item_obj("a", "kept")];
+        raw_entries.extend((0..200).map(|_| item_obj("a", "discarded")));
+        raw_entries.push(InputValue::string("invalid-1"));
+        raw_entries.push(InputValue::string("invalid-2"));
+        let raw = InputValue::array(raw_entries);
+
+        let set: HashSet<KeyedItem> = HashSet::from([KeyedItem {
+            code: "a".to_owned(),
+            payload: "kept".to_owned(),
+        }]);
+        SET_PROJECTIONS.with(|c| c.set(0));
+        let projected = set.project(Some(&raw), &ctx);
+        assert_eq!(SET_PROJECTIONS.with(Cell::get), 1);
+        let Decoded::Set(ref s) = projected else {
+            panic!("expected Decoded::Set");
+        };
+        assert!(!s.has_colliding_items);
+        assert_eq!(s.items, [Decoded::String("kept".into()), Decoded::Missing]);
+        assert_eq!(s.walk, [(0, 0), (201, 1), (202, 1)]);
+
+        // Equality is symmetric when one side has a failed entry and identical when clean.
+        let canonical = set.project(None, &ctx);
+        assert_ne!(canonical, projected);
+        assert_ne!(projected, canonical);
+        let clean_raw = InputValue::array(vec![item_obj("a", "kept"), item_obj("a", "x")]);
+        let clean_dup = set.project(Some(&clean_raw), &ctx);
+        assert_eq!(clean_dup, canonical);
+        assert_eq!(decoded_hash(&clean_dup), decoded_hash(&canonical));
+
+        // Distinct pre-transform entries ("a" vs "A") that merge during transform set has_colliding_items.
+        let mut btree: BTreeSet<KeyedItem> = BTreeSet::from([
+            KeyedItem {
+                code: "a".to_owned(),
+                payload: "safe".to_owned(),
+            },
+            KeyedItem {
+                code: "A".to_owned(),
+                payload: "invalid-winner".to_owned(),
+            },
+        ]);
+        btree.transform();
+
+        let mut colliding = vec![item_obj("a", "safe")];
+        colliding.extend((0..200).map(|_| item_obj("A", "invalid-winner")));
+        let colliding_raw = InputValue::array(colliding);
+        SET_PROJECTIONS.with(|c| c.set(0));
+        let projected_colliding = btree.project(Some(&colliding_raw), &ctx);
+        assert_eq!(SET_PROJECTIONS.with(Cell::get), 1);
+        let Decoded::Set(ref s) = projected_colliding else {
+            panic!("expected Decoded::Set");
+        };
+        assert!(s.has_colliding_items);
+        assert_eq!(s.items, [Decoded::String("invalid-winner".into())]);
+        assert!(s.walk.is_empty());
     }
 }
