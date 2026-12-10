@@ -473,6 +473,10 @@ impl Context {
         self
     }
 
+    pub(crate) fn reporter(&self) -> &Reporter {
+        &self.state.app.reporter
+    }
+
     /// Returns the context of the current task, or `None` outside the application, such as in a
     /// task spawned with `tokio::spawn`.
     pub fn current() -> Option<Self> {

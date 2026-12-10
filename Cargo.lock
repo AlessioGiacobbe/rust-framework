@@ -2765,7 +2765,6 @@ dependencies = [
  "aws-sdk-s3",
  "aws-smithy-http-client",
  "axum",
- "backtrace",
  "base64 0.23.1",
  "bytes",
  "cap-std",
