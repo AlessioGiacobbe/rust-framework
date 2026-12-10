@@ -291,7 +291,7 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
             for (key, values) in wanted {
                 if !linked.contains(key) {
                     attached.push(key.clone());
-                } else if values.is_some() {
+                } else if values.as_ref().is_some_and(|values| values.len() > 0) {
                     updated.push(key.clone());
                 }
             }

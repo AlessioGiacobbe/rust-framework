@@ -2434,6 +2434,22 @@ async fn join_row_values_fill_from_a_form_and_build_in_steps() -> laravel::Resul
             at("2026-11-03T09:00:00Z"),
             "values that set no column write nothing"
         );
+        let untouched = EditMembership {
+            level: Sometimes::Missing,
+            expires_at: Sometimes::Missing,
+        };
+        let changes = taylor
+            .roles()
+            .sync([
+                (1, joined!(Membership { ..&untouched })),
+                (2, joined!(Membership { ..&untouched })),
+            ])
+            .await?;
+        assert!(
+            changes.attached.is_empty() && changes.detached.is_empty() && changes.updated.is_empty(),
+            "a sync whose values set no column changes no row"
+        );
+        assert_eq!(row(2).await?.updated_at, at("2026-11-03T09:00:00Z"));
 
         let james = User::find_or_fail(3).await?;
         james.roles().attach((1, Membership::values().level("member"))).await?;
