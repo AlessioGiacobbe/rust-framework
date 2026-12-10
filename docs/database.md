@@ -101,7 +101,7 @@ fn database(env: &Env) -> Database {
 
     database.add_connection(
         "reporting",
-        ConnectionConfig::new(env.get("REPORTING_DATABASE_URL").unwrap_or_default())
+        ConnectionConfig::new(env.get::<String>("REPORTING_DATABASE_URL").unwrap_or_default())
             .max_connections(20),
     );
 
