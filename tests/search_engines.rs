@@ -14,6 +14,7 @@ use laravel::db::{self, col};
 use laravel::http::client::{self, Request};
 use laravel::http::{Json, Request as HttpRequest};
 use laravel::model::{BelongsTo, create, model, update};
+use laravel::numeric::Decimal;
 use laravel::search::{self, Searchable};
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -78,6 +79,18 @@ pub struct Ticket {
 }
 
 impl Searchable for Ticket {}
+
+/// A model with a `Decimal` price, as the database guide recommends for money.
+#[model(searchable)]
+pub struct Product {
+    pub id: i64,
+    #[search]
+    pub name: String,
+    #[search(filterable, sortable)]
+    pub price: Decimal,
+}
+
+impl Searchable for Product {}
 
 /// A filter on a UUID key takes a `Uuid`, which every engine compares with the key its index keeps.
 async fn tickets_filter_on_their_keys() -> laravel::Result<()> {
@@ -679,6 +692,62 @@ async fn a_failed_search_points_at_the_line_that_ran_it() {
                 "{error}"
             );
         }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_decimal_field_is_indexed_filtered_and_sorted_as_a_number() {
+    let directory = crate::support::TempDir::new("search-decimal");
+    let app = app(&directory, typesense()).await;
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("products", |table| {
+                table.id();
+                table.string("name");
+                table.decimal("price", 8, 2);
+            })
+            .await?;
+        let http = client::fake()
+            .with(
+                "typesense.test:8108/collections/products/documents/import*",
+                client::sequence()
+                    .push(404)
+                    .push(client::response().body("{\"success\":true}\n")),
+            )
+            .with(
+                "typesense.test:8108/collections/products/documents/search*",
+                json!({ "hits": [{ "document": { "id": "1" } }], "found": 1 }),
+            )
+            .with("*", json!({}))
+            .prevent_stray_requests();
+
+        create!(Product {
+            name: "Desk lamp",
+            price: "19.99".parse::<Decimal>()?
+        })
+        .await?;
+        let found = Product::search("lamp")
+            .filter(Product::price.le(Decimal::from(25)))
+            .order_by(Product::price.asc())
+            .keys()
+            .await?;
+        assert_eq!(found, [1]);
+
+        let sent = http.sent();
+        let fields = &sent[1].json::<Value>()?["fields"];
+        assert_eq!(
+            fields[1],
+            json!({ "name": "price", "type": "float", "facet": true, "optional": false, "sort": true })
+        );
+        let line: Value = serde_json::from_slice(sent[2].body().strip_suffix(b"\n").unwrap())?;
+        assert_eq!(line, json!({ "id": "1", "name": "Desk lamp", "price": 19.99 }));
+        let search = query(&sent[3]);
+        assert_eq!(search["filter_by"], "price:<=25.0");
+        assert_eq!(search["sort_by"], "price:asc");
         Ok::<_, laravel::Error>(())
     })
     .await
