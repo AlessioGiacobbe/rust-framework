@@ -433,7 +433,8 @@ pub trait UserProvider: Send + Sync + 'static {
     ///
     ///     async fn mark_email_as_verified(&self, user: &User) -> laravel::Result<()> {
     ///         let id = user.id;
-    ///         db::query!("UPDATE users SET email_verified_at = CURRENT_TIMESTAMP WHERE id = {id}").update().await?;
+    ///         let now = laravel::now();
+    ///         db::query!("UPDATE users SET email_verified_at = {now} WHERE id = {id}").update().await?;
     ///         Ok(())
     ///     }
     /// }
