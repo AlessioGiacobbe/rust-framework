@@ -1931,7 +1931,19 @@ async fn runtime_byok_providers_failover_custom_instances_and_fakes() {
             ProviderConfig::from(LaravelCloud::default())
                 .resolve_model(Some(&Model::Balanced))
                 .as_deref(),
-            Some("anthropic/claude-sonnet-5")
+            Some("anthropic/claude-sonnet-5-5")
+        );
+        assert_eq!(
+            ProviderConfig::from(LaravelCloud::default())
+                .resolve_model(Some(&Model::Cheapest))
+                .as_deref(),
+            Some("anthropic/claude-haiku-5-5")
+        );
+        assert_eq!(
+            ProviderConfig::from(LaravelCloud::default())
+                .resolve_model(Some(&Model::Smartest))
+                .as_deref(),
+            Some("anthropic/claude-fable-5-2")
         );
 
         drop(http_fake);
@@ -3260,16 +3272,27 @@ async fn laravel_cloud_gauntlet_live() {
         .create();
 
     app.scope(async || {
-        // 1. Anthropic Messages path via Laravel Cloud (`Model::Cheapest` -> `anthropic/claude-haiku-5-5`)...
+        // 1. Anthropic Messages path via Laravel Cloud (`Model::Cheapest` -> `anthropic/claude-haiku-5-5`,
+        //    `Model::Balanced` -> `anthropic/claude-sonnet-5-5`)...
         let claude_plain = ai::prompt("Reply with the single word: cloud-claude")
             .model(Model::Cheapest)
             .await
             .expect("laravel-cloud claude plain");
         println!(
-            "[1a-cloud-claude] model={} out={:?} usage={:?}",
+            "[1a-cloud-claude-cheapest] model={} out={:?} usage={:?}",
             claude_plain.model, claude_plain.output, claude_plain.usage
         );
         assert!(claude_plain.output.to_ascii_lowercase().contains("cloud-claude"));
+
+        let claude_balanced = ai::prompt("Reply with the single word: cloud-sonnet")
+            .model(Model::Balanced)
+            .await
+            .expect("laravel-cloud claude balanced");
+        println!(
+            "[1a2-cloud-claude-balanced] model={} out={:?} usage={:?}",
+            claude_balanced.model, claude_balanced.output, claude_balanced.usage
+        );
+        assert!(claude_balanced.output.to_ascii_lowercase().contains("cloud-sonnet"));
 
         let claude_stream = LiveGauntletAgent::default()
             .prompt("Look up ACME and GLOBEX prices with get_price and report their sum.")
