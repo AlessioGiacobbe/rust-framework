@@ -10,6 +10,7 @@ use crate::config::dotenv;
 use crate::console::markup::clean;
 use crate::console::{CommandsInternals as _, Console, ConsoleInternals as _};
 use crate::context::{App, Context, Internals};
+use crate::crypt::KeyError;
 use crate::errors::panic;
 
 impl Application {
@@ -222,6 +223,13 @@ impl Application {
             crate::foundation::Host::Server,
         );
 
+        if matches!(self.encrypter(), Err(KeyError::Missing)) {
+            tracing::warn!(
+                target: telemetry::COMMAND_TARGET,
+                "no application encryption key has been specified, so cookies, sessions, and every route in the \
+                 `web` middleware group will fail until one is set; run `cargo run -- key:generate` to create one"
+            );
+        }
         console.info(format!("Server running at `http://{address}`. Press Ctrl+C to stop."));
 
         let (stopping, stopped) = tokio::sync::oneshot::channel();

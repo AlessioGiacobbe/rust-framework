@@ -233,6 +233,34 @@ async fn requests_are_logged_once_their_response_is_sent_or_the_client_leaves() 
     server.abort();
 }
 
+#[tokio::test]
+async fn serving_without_an_application_key_warns_once() {
+    let (lines, _guard) = Lines::capture();
+    let app = app(Env::from_iter([("APP_KEY", "")]));
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let server = tokio::spawn(app.serve(address));
+
+    for _ in 0..2 {
+        request_over_tcp(address, "GET /id").await;
+    }
+    server.abort();
+
+    let warnings: Vec<_> = lines
+        .json()
+        .into_iter()
+        .filter(|line| line["target"] == "laravel::console" && line["level"] == "WARN")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    let message = warnings[0]["fields"]["message"].as_str().unwrap();
+    let expected = "no application encryption key has been specified";
+    assert!(message.starts_with(expected), "{message}");
+    assert!(message.contains("`web` middleware group"), "{message}");
+    assert!(message.contains("key:generate"), "{message}");
+}
+
 /// The body of the response to `request`, such as `GET /`, sent over HTTP/1.0, which ends the
 /// response by closing the connection.
 async fn request_over_tcp(address: std::net::SocketAddr, request: &str) -> String {
