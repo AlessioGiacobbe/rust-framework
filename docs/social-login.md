@@ -220,11 +220,11 @@ async fn find_or_create_user(profile: &social::User) -> laravel::Result<Option<U
         return Ok(linked);
     }
 
-    let Some(email) = profile.verified_email() else {
+    let Some(email) = profile.verified_email().map(str::to_lowercase) else {
         return Ok(None);
     };
 
-    if let Some(mut user) = User::first_where(User::email.eq(email)).await? {
+    if let Some(mut user) = User::first_where(User::email.eq(&email)).await? {
         if user.email_verified_at.is_none() {
             update!(user { password: None, email_verified_at: laravel::now() }).await?;
         }
@@ -237,8 +237,8 @@ async fn find_or_create_user(profile: &social::User) -> laravel::Result<Option<U
     }
 
     let user = create!(User {
-        name: profile.name.as_deref().unwrap_or(email),
-        email,
+        name: profile.name.as_deref().unwrap_or(&email),
+        email: &email,
         email_verified_at: laravel::now(),
         provider: &profile.provider,
         provider_id: &profile.id,

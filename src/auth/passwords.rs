@@ -61,6 +61,7 @@ const INVALID: &str = "This password reset token is invalid.";
 /// #[laravel::input]
 /// #[validate(anyone)]
 /// struct ForgotPassword {
+///     #[transform(lowercase)]
 ///     #[validate(required)]
 ///     email: String,
 /// }
