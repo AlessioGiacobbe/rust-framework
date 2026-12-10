@@ -825,11 +825,14 @@ async fn session_validation_failures_show_the_errors() {
 
 #[tokio::test]
 async fn named_form_errors_are_asserted_in_their_form() {
-    let response = app().post("/invalid/login").await;
+    let response = app().post("/invalid/login").from("/").await;
 
     response.assert_invalid_in("login", &["email"]);
     let message = failure(|| {
         response.assert_invalid(&["email"]);
+    });
+    let without_errors = failure(|| {
+        response.assert_redirect_back_without_errors();
     });
 
     assert!(
@@ -837,6 +840,10 @@ async fn named_form_errors_are_asserted_in_their_form() {
             "expected validation errors, but the `login` form has some: use `assert_invalid_in(\"login\", ..)`"
         ),
         "{message}"
+    );
+    assert!(
+        without_errors.contains("unexpected validation errors in the `login` form"),
+        "{without_errors}"
     );
 }
 

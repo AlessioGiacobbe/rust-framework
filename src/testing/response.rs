@@ -563,14 +563,21 @@ impl TestResponse {
     }
 
     /// Assert a redirect back, as [`assert_redirect_back`](Self::assert_redirect_back) does, with
-    /// no validation errors in the session.
+    /// no validation errors in the session, for any form.
     ///
     /// # Panics
     ///
     /// Panics when the assertion fails, or the request has no `Referer` header.
     #[track_caller]
     pub fn assert_redirect_back_without_errors(&self) -> &Self {
-        self.assert_redirect_back().assert_valid(&[])
+        self.assert_redirect_back().assert_valid(&[]);
+        if let Some(form) = self.named_form_with_errors() {
+            panic!(
+                "unexpected validation errors in the `{form}` form\n\n{}",
+                self.summary()
+            );
+        }
+        self
     }
 
     /// Assert a redirect to a [signed URL](crate::url::signed_route) of the route that `handler`
