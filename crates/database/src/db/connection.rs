@@ -149,8 +149,15 @@ impl Connection {
         }
     }
 
-    /// Whether this task's queries on this handle join an open transaction.
-    pub(crate) fn in_transaction(&self) -> bool {
+    /// Return whether this handle's queries join a transaction open on this connection in the
+    /// current task.
+    ///
+    /// It's `true` inside a [`transaction`](Self::transaction) closure or a
+    /// [`scope`](Transaction::scope) on this connection, including in a savepoint, and `false`
+    /// outside one, inside another connection's transaction, and on a handle from
+    /// [`outside_transaction`](Self::outside_transaction).
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
         matches!(self.joined(None), Ok(Some(_)))
     }
 

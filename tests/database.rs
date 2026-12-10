@@ -991,6 +991,52 @@ async fn ambient_callbacks_are_isolated_between_joined_transactions_and_inherite
     .await
 }
 
+#[tokio::test]
+async fn connections_report_whether_their_queries_join_a_transaction() -> laravel::Result<()> {
+    let app = application();
+    app.scope(async || {
+        let primary = db::default_connection()?;
+        assert!(!db::in_transaction()?);
+        assert!(!primary.in_transaction());
+
+        primary
+            .transaction(async |_| {
+                assert!(db::in_transaction()?);
+                assert!(db::default_connection()?.in_transaction());
+                assert!(!db::default_connection()?.outside_transaction().in_transaction());
+                assert!(!db::connection("reporting")?.in_transaction());
+
+                db::default_connection()?
+                    .transaction(async |_| {
+                        assert!(db::default_connection()?.in_transaction());
+                        Ok(())
+                    })
+                    .await?;
+                db::connection("reporting")?
+                    .transaction(async |_| {
+                        assert!(db::in_transaction()?);
+                        assert!(db::connection("reporting")?.in_transaction());
+                        Ok(())
+                    })
+                    .await?;
+                assert!(!db::connection("reporting")?.in_transaction());
+
+                let spawned = db::default_connection()?;
+                assert!(!laravel::task::spawn(async move { spawned.in_transaction() }).await?);
+                Ok(())
+            })
+            .await?;
+
+        let rolled_back: laravel::Result<()> = primary
+            .transaction(async |_| Err(laravel::abort_with(400, "Rollback the transaction")))
+            .await;
+        assert!(rolled_back.is_err());
+        assert!(!db::in_transaction()?);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]

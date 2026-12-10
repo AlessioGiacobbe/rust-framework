@@ -539,6 +539,22 @@ pub fn connection(name: &str) -> Result<Connection> {
     manager().connection(name)
 }
 
+/// Return whether queries on the default connection join a transaction open in the current task.
+/// Inside [`using_connection`], this checks the connection that call names. For another
+/// connection, call [`Connection::in_transaction`].
+///
+/// # Errors
+///
+/// Returns an error when the default connection can't be resolved.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn in_transaction() -> Result<bool> {
+    Ok(default_connection()?.in_transaction())
+}
+
 /// Begin a transaction on the default connection's writer, which you commit or roll back yourself.
 ///
 /// # Errors
