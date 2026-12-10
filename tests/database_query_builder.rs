@@ -781,6 +781,56 @@ async fn mariadb_upserts_read_the_new_values_with_values() {
     );
 }
 
+/// A JSON path write starts a column that holds NULL from an empty document, because each
+/// database's JSON functions return NULL for a NULL document.
+#[tokio::test]
+async fn json_path_writes_start_a_null_column_from_an_empty_document() {
+    let update = async |connection: &Connection| {
+        connection
+            .table("users")
+            .update(values! { "options->theme": "dark", "options->size": 5 })
+            .await
+    };
+    let index = async |connection: &Connection| connection.table("users").update(values! { "tags->[0]": "a" }).await;
+
+    assert_eq!(
+        written_sql(&sqlite(), update).await,
+        [
+            "update `users` set `options` = json_set(coalesce(`options`, '{}'), '$.\"theme\"', json(?), '$.\"size\"', json(?))"
+        ]
+    );
+    assert_eq!(
+        written_sql(&sqlite(), index).await,
+        ["update `users` set `tags` = json_set(coalesce(`tags`, '[]'), '$[0]', json(?))"]
+    );
+    #[cfg(feature = "database-postgres")]
+    {
+        assert_eq!(
+            written_sql(&postgres(), update).await,
+            [
+                r#"update "users" set "options" = jsonb_set(jsonb_set(coalesce("options"::jsonb, '{}'::jsonb), '{"theme"}', $1), '{"size"}', $2)"#
+            ]
+        );
+        assert_eq!(
+            written_sql(&postgres(), index).await,
+            [r#"update "users" set "tags" = jsonb_set(coalesce("tags"::jsonb, '[]'::jsonb), '{0}', $1)"#]
+        );
+    }
+    #[cfg(feature = "database-mysql")]
+    for connection in [mysql, mariadb] {
+        assert_eq!(
+            written_sql(&connection(), update).await,
+            [
+                "update `users` set `options` = json_set(coalesce(`options`, json_object()), '$.\"theme\"', ?, '$.\"size\"', ?)"
+            ]
+        );
+        assert_eq!(
+            written_sql(&connection(), index).await,
+            ["update `users` set `tags` = json_set(coalesce(`tags`, json_array()), '$[0]', ?)"]
+        );
+    }
+}
+
 #[tokio::test]
 async fn reads_that_need_one_query_shape_fail_before_running() {
     assert_eq!(
@@ -1451,6 +1501,29 @@ async fn json_paths() -> laravel::Result<()> {
             .contains("JSON path key")
     );
     json_user.delete().await?;
+
+    // A column that holds NULL starts from an empty document...
+    users()
+        .insert([
+            values! { name: "Null", email: "null@example.com", options: None::<serde_json::Value> },
+            values! { name: "Empty", email: "empty@example.com", options: json!({}) },
+        ])
+        .await?;
+    let unset = users().filter(col("email").is_in(["null@example.com", "empty@example.com"]));
+    let written = unset
+        .update(values! { "options->theme": "dark", "options->size": 5 })
+        .await?;
+    assert_eq!(written, 2);
+    assert_eq!(
+        unset
+            .clone()
+            .order_by("email")
+            .pluck::<String>("options->theme")
+            .await?,
+        ["dark", "dark"]
+    );
+    assert_eq!(unset.clone().filter(col("options->size").eq(5)).count().await?, 2);
+    unset.delete().await?;
 
     Ok(())
 }

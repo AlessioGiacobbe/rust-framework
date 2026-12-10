@@ -855,7 +855,7 @@ For updating numeric columns like counters or balances, the query builder provid
 db::table("users").filter(col("id").eq(1)).increment("votes", 5).await?;
 ```
 
-To update a single field inside a JSON column without overwriting the rest of the document, use `->` syntax in the column key. The parent key along the path must already exist:
+To update a single field inside a JSON column without overwriting the rest of the document, use `->` syntax in the column key:
 
 ```rust
 db::table("users").filter(col("id").eq(1)).update(values! { "options->theme": "dark" }).await?;

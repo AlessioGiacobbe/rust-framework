@@ -1153,12 +1153,23 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Writes `writes` into the JSON column `name`. A column that holds NULL starts from an empty
+    /// document, an array when the first path starts with an index, because the database's JSON
+    /// functions return NULL for a NULL document.
     fn json_write(&mut self, name: &str, writes: &[(&[JsonKey], &Expr)]) -> Result<()> {
+        let array = writes
+            .first()
+            .is_some_and(|(json, _)| matches!(json.first(), Some(JsonKey::Index(_))));
         match self.driver {
             Driver::Postgres => {
                 self.sql.push_str(&"jsonb_set(".repeat(writes.len()));
+                self.sql.push_str("coalesce(");
                 self.identifier(name);
-                self.sql.push_str("::jsonb");
+                self.sql.push_str(if array {
+                    "::jsonb, '[]'::jsonb)"
+                } else {
+                    "::jsonb, '{}'::jsonb)"
+                });
                 for (json, value) in writes {
                     self.sql.push_str(", '{");
                     for (index, key) in json.iter().enumerate() {
@@ -1185,8 +1196,14 @@ impl Compiler<'_> {
                 }
             }
             Driver::MySql | Driver::MariaDb | Driver::Sqlite => {
-                self.sql.push_str("json_set(");
+                self.sql.push_str("json_set(coalesce(");
                 self.identifier(name);
+                self.sql.push_str(match (self.driver, array) {
+                    (Driver::Sqlite, false) => ", '{}')",
+                    (Driver::Sqlite, true) => ", '[]')",
+                    (_, false) => ", json_object())",
+                    (_, true) => ", json_array())",
+                });
                 for (json, value) in writes {
                     self.sql.push_str(", ");
                     self.json_path(json)?;
