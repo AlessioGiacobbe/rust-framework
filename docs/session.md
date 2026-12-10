@@ -56,7 +56,7 @@ The `cookie` driver works well as long as your sessions stay small. Browsers ign
 <a name="the-database-session-table"></a>
 ### The database session table
 
-The `database` driver stores sessions in a `sessions` table. New applications include this table in their initial migration alongside the `users` table. If your application doesn't have it yet, add a [migration](migrations.md) that holds only the `session::table!` macro, which creates the table:
+The `database` driver stores sessions in a `sessions` table. New applications include a migration that creates this table. If your application doesn't have it yet, add a [migration](migrations.md) that holds only the `session::table!` macro, which creates the table:
 
 ```rust
 // database/migrations/2026_01_01_000000_create_sessions_table.rs
