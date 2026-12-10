@@ -160,7 +160,7 @@ fn types(table: &mut Blueprint) {
     table.timestamp("p");
     table.time("q");
     table.time_tz("r");
-    table.timestamp("s");
+    table.timestamp_tz("s");
     table.year("t");
     table.binary("u");
     table.binary("v").length(16);
@@ -191,9 +191,34 @@ fn column_types_compile_for_postgres() {
     assert_eq!(
         sql(&postgres().schema().create("types", types)),
         [
-            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) without time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" varchar(26) not null, "y" varchar(45) not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
+            r#"create table "types" ("a" serial not null primary key, "b" smallint not null, "c" smallint not null, "d" integer not null, "e" bigint not null, "f" float(53) not null, "g" double precision not null, "h" char(2) not null, "i" text not null, "j" text not null, "k" text not null, "l" varchar(255) check ("l" in (E'x', E'y')) not null, "m" jsonb not null, "n" date not null, "o" timestamp(3) without time zone not null, "p" timestamp(6) without time zone not null, "q" time(6) without time zone not null, "r" time(6) with time zone not null, "s" timestamp(6) with time zone not null, "t" integer not null, "u" bytea not null, "v" bytea not null, "w" uuid not null, "x" varchar(26) not null, "y" varchar(45) not null, "z" varchar(17) not null, "aa" uuid not null, "ab" bytea not null, "taggable_type" varchar(255) not null, "taggable_id" bigint not null, "remember_token" varchar(100) null)"#,
             r#"create index "types_taggable_type_taggable_id_index" on "types" ("taggable_type", "taggable_id")"#,
         ]
+    );
+}
+
+#[cfg(feature = "database-postgres")]
+#[test]
+fn timestamps_with_a_time_zone_compile_for_postgres() {
+    assert_eq!(
+        sql(&postgres().schema().create("events", |table| {
+            table.timestamps_tz().precision(3);
+            table.soft_deletes_tz();
+        })),
+        [
+            r#"create table "events" ("created_at" timestamp(3) with time zone null, "updated_at" timestamp(3) with time zone null, "deleted_at" timestamp(6) with time zone null)"#,
+        ]
+    );
+}
+
+#[test]
+fn timestamps_with_a_time_zone_are_timestamps_on_sqlite() {
+    assert_eq!(
+        sql(&sqlite().schema().create("events", |table| {
+            table.timestamps_tz();
+            table.soft_deletes_tz();
+        })),
+        ["create table `events` (`created_at` datetime null, `updated_at` datetime null, `deleted_at` datetime null)"]
     );
 }
 
@@ -1504,6 +1529,7 @@ async fn column_values_round_trip(db: Connection) -> laravel::Result<()> {
             table.date_time("starts_at");
             table.timestamp("ends_at");
             table.timestamps();
+            table.timestamp_tz("checked_at");
             table.uuid("token");
             table.ip_address("ip");
             table.mac_address("mac");
@@ -1517,6 +1543,7 @@ async fn column_values_round_trip(db: Connection) -> laravel::Result<()> {
             ends_at: at,
             created_at: at,
             updated_at: at,
+            checked_at: at,
             token: "67e55044-10b1-426f-9247-bb680e5fe0c8".parse::<uuid::Uuid>()?,
             ip: "192.168.1.1".parse::<IpAddr>()?,
             mac: "00:1b:44:11:3a:b7",
@@ -1528,7 +1555,7 @@ async fn column_values_round_trip(db: Connection) -> laravel::Result<()> {
     assert_eq!(row().value::<Decimal>("price").await?, Some("19.99".parse()?));
     row().increment("price", "0.20".parse::<Decimal>()?).await?;
     assert_eq!(row().value::<Decimal>("price").await?, Some("20.19".parse()?));
-    for column in ["starts_at", "ends_at", "created_at", "updated_at"] {
+    for column in ["starts_at", "ends_at", "created_at", "updated_at", "checked_at"] {
         assert_eq!(row().value::<Timestamp>(column).await?, Some(at), "{column}");
         assert_eq!(row().value::<DateTime>(column).await?, Some(civil), "{column}");
     }
