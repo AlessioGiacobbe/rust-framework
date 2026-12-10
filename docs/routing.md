@@ -236,6 +236,7 @@ This route matches `/archive`, `/archive/2026`, and `/archive/2026/10`. Give eac
 
 ```rust
 use laravel::prelude::*;
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct ArchiveParams {
@@ -260,6 +261,7 @@ A parameter that doesn't parse into its type is a `404`, so the type you choose 
 
 ```rust
 use laravel::prelude::*;
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -305,6 +307,7 @@ A handler may take a model and other route parameters together. Take the model a
 
 ```rust
 use laravel::prelude::*;
+use serde::Deserialize;
 
 use crate::models::Post;
 
