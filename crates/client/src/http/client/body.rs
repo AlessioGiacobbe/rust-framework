@@ -113,9 +113,11 @@ impl Outgoing {
                     .body(reqwest::Body::from(file))
             }
             Self::Multipart { fields, parts } => {
-                let mut form = Form::new();
+                // Field names go out as browsers send them, since PHP and multer drop a field named
+                // with the `name*=` form that the multipart encoder uses for other characters...
+                let mut form = Form::new().percent_encode_noop();
                 for (name, value) in fields {
-                    form = form.text(name.clone(), value.clone());
+                    form = form.text(field_name(name), value.clone());
                 }
                 for part in parts {
                     let attachment = &part.attachment;
@@ -140,7 +142,7 @@ impl Outgoing {
                                 .with_source(error),
                             )
                         })?;
-                    form = form.part(part.name.clone(), body);
+                    form = form.part(field_name(&part.name), body);
                 }
                 builder.multipart(form)
             }
@@ -178,6 +180,12 @@ impl Outgoing {
 
         Ok(request)
     }
+}
+
+/// A multipart field name as the HTML standard encodes it: UTF-8, with quotes and line breaks
+/// percent-encoded so the name can't end its quotes or its header.
+fn field_name(name: &str) -> String {
+    name.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A")
 }
 
 pub(super) fn encode(fields: &[(String, String)]) -> String {

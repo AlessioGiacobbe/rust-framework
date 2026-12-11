@@ -109,6 +109,30 @@ async fn attachments_are_sent_as_multipart_forms_with_their_fields() {
 }
 
 #[tokio::test]
+async fn multipart_field_names_reach_the_server_as_browsers_send_them() {
+    let url = server().await;
+    let app = application();
+    app.scope(async || {
+        let received: Value = client::post(format!("{url}/upload"))
+            .attach("pièce jointe", Attachment::from_data("pdf bytes", "facture.pdf"))
+            .form([("prénom", "Zoë"), ("say \"hi\"\r\nX: y", "hello")])
+            .ensure_successful()
+            .await
+            .unwrap()
+            .json()
+            .unwrap();
+
+        assert_eq!(
+            received["fields"],
+            json!({ "prénom": "Zoë", "say %22hi%22%0D%0AX: y": "hello" })
+        );
+        assert_eq!(received["files"][0]["name"], "pièce jointe");
+        assert_eq!(received["files"][0]["file_name"], "facture.pdf");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn retries_send_attached_files_again() {
     let url = server().await;
     let directory = TempDir::with_files("http-upload-retries", &[("data.csv", "a,b\n1,2\n")]);
