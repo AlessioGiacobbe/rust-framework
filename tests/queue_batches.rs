@@ -646,6 +646,31 @@ async fn jobs_a_batch_job_adds_to_its_chain_and_a_retried_chain_count_as_the_bat
 }
 
 #[tokio::test]
+async fn a_batch_that_finishes_again_after_a_retry_goes_on_with_its_chain_once() {
+    let directory = crate::support::TempDir::new("queue-batches-chain-once");
+    let app = sqlite(&directory, "database").await;
+    app.scope(async || {
+        queue::chain(queue::batch([queue::chain(item_then("x", "fail")).then(item("y"))]).allow_failures())
+            .then(item("after"))
+            .await
+    })
+    .await
+    .unwrap();
+    work(&app, "").await.assert_successful();
+    assert_eq!(records(&app).await, ["x", "failed x", "after"]);
+
+    clear(&app).await;
+    app.resolve::<Repaired>().await.0.store(true, Ordering::SeqCst);
+    app.command("queue:retry all").await.assert_successful();
+    work(&app, "").await.assert_successful();
+    assert_eq!(
+        records(&app).await,
+        ["x", "y"],
+        "the chain already went on when the batch first finished"
+    );
+}
+
+#[tokio::test]
 async fn a_retried_job_that_adds_jobs_reopens_its_finished_batch() {
     let directory = crate::support::TempDir::new("queue-batches-retry-adds");
     let app = sqlite(&directory, "database").await;

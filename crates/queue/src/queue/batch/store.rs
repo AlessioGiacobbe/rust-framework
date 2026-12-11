@@ -205,11 +205,22 @@ impl Store {
                     let finished_at = finished_now.then_some(now);
                     self.batch(&batch).update(values! { finished_at: finished_at }).await?;
                 }
+                let finally = finished_now && !finished;
+                // The chain goes on once, so a retry that finishes the batch again doesn't go on twice...
+                if finally && options.continuation.is_some() {
+                    let rest = Options {
+                        continuation: None,
+                        ..options.clone()
+                    };
+                    let rest = serde_json::to_string(&rest)
+                        .map_err(|error| crate::error::fail(format!("the batch couldn't be encoded: {error}")))?;
+                    self.batch(&batch).update(values! { options: rest }).await?;
+                }
 
                 Ok(Some(Reached {
                     then: !cancelled && was_pending > 0 && pending == 0,
                     catch: failed_now && was_failed == 0,
-                    finally: finished_now && !finished,
+                    finally,
                     cancelled,
                     options,
                 }))
