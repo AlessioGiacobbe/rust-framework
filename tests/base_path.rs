@@ -96,7 +96,32 @@ async fn a_request_for_several_ranges_of_a_static_file_gets_the_whole_file() {
         .header("range", "bytes=0-1,4-5")
         .await
         .assert_ok()
+        .assert_header_missing("content-range")
         .assert_see("User-agent: *");
+}
+
+#[tokio::test]
+async fn fallback_routes_still_receive_multi_range_headers() {
+    let root = root("fallback-ranges");
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.fallback(
+                    |request: Request| async move { request.header("range").unwrap_or("missing").to_owned() },
+                );
+            });
+        })
+        .create();
+
+    app.get("/not-a-public-file")
+        .header("range", "bytes=0-1,4-5")
+        .await
+        .assert_ok()
+        .assert_see("bytes=0-1,4-5");
 }
 
 #[cfg(feature = "minijinja")]

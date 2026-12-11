@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::http::{IntoResponse, Response};
 use axum::body::Body;
-use http::{HeaderMap, HeaderValue, Method, header};
+use http::{HeaderValue, Method, header};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
@@ -112,8 +112,8 @@ impl File {
             return None;
         }
 
-        ignore_multiple_ranges(request.headers_mut());
         let response = ServeFile::new(&path)
+            .ignore_multi_range_requests(true)
             .oneshot(request)
             .await
             .unwrap_or_else(|never| match never {});
@@ -279,17 +279,6 @@ pub fn content_disposition(kind: &str, name: &str) -> HeaderValue {
     }
 
     HeaderValue::try_from(value).expect("the disposition is visible ASCII")
-}
-
-/// Drops a `Range` header that asks for several ranges, so the whole file is sent, as storage
-/// downloads do, rather than a `416`: `tower-http` only sends a single range.
-pub(crate) fn ignore_multiple_ranges(headers: &mut HeaderMap) {
-    if headers
-        .get(header::RANGE)
-        .is_some_and(|range| range.as_bytes().contains(&b','))
-    {
-        headers.remove(header::RANGE);
-    }
 }
 
 #[cfg(test)]

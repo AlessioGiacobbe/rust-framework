@@ -766,6 +766,7 @@ fn compile_fallback<B: BoundaryLayer>(
 
     let unmatched = serving.unmatched;
     let static_files = ServeDir::new(public_path)
+        .ignore_multi_range_requests(true)
         .call_fallback_on_method_not_allowed(true)
         .fallback(ServeAssets { assets, fallback });
 
@@ -774,14 +775,11 @@ fn compile_fallback<B: BoundaryLayer>(
         async move {
             match unmatched(request).await {
                 Ok(response) => response,
-                Err(mut request) => {
-                    crate::http::file::ignore_multiple_ranges(request.headers_mut());
-                    static_files
-                        .oneshot(request)
-                        .await
-                        .expect("file serving is infallible")
-                        .into_response()
-                }
+                Err(request) => static_files
+                    .oneshot(request)
+                    .await
+                    .expect("file serving is infallible")
+                    .into_response(),
             }
         }
     })

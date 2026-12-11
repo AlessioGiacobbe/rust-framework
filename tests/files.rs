@@ -122,7 +122,15 @@ async fn a_request_for_several_ranges_gets_the_whole_file() {
         .await
         .assert_ok()
         .assert_header("content-length", "14")
+        .assert_header_missing("content-range")
         .assert_see("Revenue is up.");
+
+    app()
+        .get("/report")
+        .header("range", "bytes=0-1,not-a-range")
+        .await
+        .assert_status(416)
+        .assert_header("content-range", "bytes */14");
 }
 
 #[tokio::test]
