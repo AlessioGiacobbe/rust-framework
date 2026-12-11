@@ -1076,22 +1076,32 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// A JSON null has no length, as a missing path has none. Otherwise PostgreSQL fails on it,
+    /// MySQL counts it as one value, and SQLite as an empty array.
     fn json_length(&mut self, expr: &Expr) -> Result<()> {
         match self.driver {
             Driver::Postgres => {
-                self.sql.push_str("jsonb_array_length(");
+                self.sql.push_str("jsonb_array_length(nullif(");
                 self.jsonb_at(expr, None)?;
+                self.sql.push_str(", 'null'::jsonb))");
             }
             Driver::MySql | Driver::MariaDb => {
-                self.sql.push_str("json_length(");
+                self.sql.push_str("case when json_type(json_extract(");
+                let json = self.json_document(expr)?;
+                self.sql.push_str(", ");
+                self.json_path(json)?;
+                self.sql.push_str(")) <> json_type('null') then json_length(");
                 self.json_document_and_path(expr)?;
+                self.sql.push_str(") end");
             }
             Driver::Sqlite => {
-                self.sql.push_str("json_array_length(");
+                self.sql.push_str("case when json_type(");
                 self.json_document_and_path(expr)?;
+                self.sql.push_str(") <> 'null' then json_array_length(");
+                self.json_document_and_path(expr)?;
+                self.sql.push_str(") end");
             }
         }
-        self.sql.push(')');
 
         Ok(())
     }

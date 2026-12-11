@@ -1630,12 +1630,20 @@ async fn json_checks() -> laravel::Result<()> {
             ("Di".to_owned(), None),
         ]
     );
+    db::table("qb_users")
+        .insert(values! { name: "Ed", email: "ed@json.test", options: json!({ "languages": null }) })
+        .await?;
+    assert_eq!(
+        names(col("options->languages").json_length().ge(1)).await?,
+        ["Ada", "Bo"]
+    );
+    assert_eq!(names(col("options->languages").json_length().eq(0)).await?, ["Cy"]);
     assert_eq!(
         db::table("qb_users")
             .filter(col("email").like("%@json.test"))
             .delete()
             .await?,
-        4
+        5
     );
 
     Ok(())
