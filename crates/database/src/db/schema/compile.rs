@@ -989,6 +989,9 @@ impl Parameters for Literals {
     fn write(&mut self, driver: Driver, sql: &mut String, value: Value<'static>) {
         let written = literal(value).and_then(|literal| match (driver, literal) {
             (Driver::MariaDb, Literal::Text(text)) if self.expression => expression_text(&text),
+            // A parenthesized negative default is an expression, which MySQL copies the table to add...
+            (_, Literal::Integer(value)) if !self.expression => Ok(value.to_string()),
+            (_, Literal::Float(value)) if !self.expression && value.is_finite() => Ok(value.to_string()),
             (_, literal) => Ok(escape(driver, literal)?.as_str().to_owned()),
         });
         match written {
