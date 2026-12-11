@@ -738,6 +738,11 @@ impl<M> Builder<M> {
         self.use_write_connection = true;
         self
     }
+
+    /// Whether this query routes reads to the write connection.
+    pub(crate) const fn uses_write_connection(&self) -> bool {
+        self.use_write_connection || self.select.lock.is_some()
+    }
 }
 
 /// Build [`Values`] from `column: value` pairs.

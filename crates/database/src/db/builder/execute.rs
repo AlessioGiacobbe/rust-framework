@@ -1101,7 +1101,7 @@ impl<M> Builder<M> {
         Ok(Execution {
             connection: self.on.connection()?,
             location: self.call_site(),
-            use_write_connection: self.use_write_connection || self.select.lock.is_some(),
+            use_write_connection: self.uses_write_connection(),
         })
     }
 

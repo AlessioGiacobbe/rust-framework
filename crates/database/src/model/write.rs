@@ -546,8 +546,11 @@ pub fn __fresh<M: Model>(model: &M) -> impl Future<Output = Result<Option<M>>> +
 
 #[doc(hidden)]
 #[track_caller]
-pub fn __refresh<M: Model>(model: &M) -> impl Future<Output = Result<M>> + Send + use<M> {
-    query_of(model).use_write_connection().find_or_fail(key_of(model))
+pub fn __refresh<M: Model>(
+    model: &M,
+    relations: &dyn Fn(Builder<M>) -> Builder<M>,
+) -> impl Future<Output = Result<M>> + Send + use<M> {
+    relations(query_of(model).called_at(Location::caller()).use_write_connection()).find_or_fail(key_of(model))
 }
 
 #[doc(hidden)]

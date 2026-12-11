@@ -593,8 +593,17 @@ pub(super) fn add<M>(loaders: &mut Vec<Arc<dyn Loader<M>>>, loader: Arc<dyn Load
 }
 
 impl<M: Model, N: Model> Loader<M> for Eager<M, N> {
-    fn load<'a>(&'a self, models: &'a mut [&mut M], location: &'static Location<'static>) -> BoxFuture<'a, Result<()>> {
-        self.relation.load(models, self.related.query.clone(), location)
+    fn load<'a>(
+        &'a self,
+        models: &'a mut [&mut M],
+        use_write_connection: bool,
+        location: &'static Location<'static>,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mut query = self.related.query.clone();
+        if use_write_connection {
+            query = query.use_write_connection();
+        }
+        self.relation.load(models, query, location)
     }
 
     fn load_missing<'a>(
@@ -630,8 +639,16 @@ struct Aggregated<M: Model, N: Model> {
 }
 
 impl<M: Model, N: Model> Loader<M> for Aggregated<M, N> {
-    fn load<'a>(&'a self, models: &'a mut [&mut M], location: &'static Location<'static>) -> BoxFuture<'a, Result<()>> {
-        let query = self.eager.related.query.clone();
+    fn load<'a>(
+        &'a self,
+        models: &'a mut [&mut M],
+        use_write_connection: bool,
+        location: &'static Location<'static>,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mut query = self.eager.related.query.clone();
+        if use_write_connection {
+            query = query.use_write_connection();
+        }
         self.eager
             .relation
             .aggregate(models, query, &self.aggregate, false, location)
@@ -922,6 +939,7 @@ impl<M: Model> Builder<M> {
 pub(super) async fn load_all<M>(
     loaders: &[Arc<dyn Loader<M>>],
     models: &mut [M],
+    use_write_connection: bool,
     location: &'static Location<'static>,
 ) -> Result<()> {
     if models.is_empty() {
@@ -929,7 +947,7 @@ pub(super) async fn load_all<M>(
     }
     let mut models: Vec<&mut M> = models.iter_mut().collect();
     for loader in loaders {
-        loader.load(&mut models, location).await?;
+        loader.load(&mut models, use_write_connection, location).await?;
     }
 
     Ok(())
@@ -940,7 +958,7 @@ pub(super) async fn load_all<M>(
 pub fn __load<M: Model>(models: &mut [M], relations: impl IntoEager<M>) -> BoxFuture<'_, Result<()>> {
     let location = Location::caller();
     let loaders = relations.__with(__query::<M>()).eager;
-    Box::pin(async move { load_all(&loaders, models, location).await })
+    Box::pin(async move { load_all(&loaders, models, false, location).await })
 }
 
 /// Methods on a list of models, such as the `Vec` that a query returns, which read the models'
@@ -1095,7 +1113,8 @@ pub trait ModelList<M: Model> {
 #[track_caller]
 fn load_aggregates<M: Model>(models: &mut [M], query: Builder<M>) -> BoxFuture<'_, Result<()>> {
     let location = Location::caller();
-    Box::pin(async move { load_all(&query.eager, models, location).await })
+    let use_write_connection = query.uses_write_connection();
+    Box::pin(async move { load_all(&query.eager, models, use_write_connection, location).await })
 }
 
 impl<M: Model> ModelList<M> for [M] {
@@ -2152,6 +2171,9 @@ where
     ) -> Result<HashMap<K, Row>> {
         let mut rows = HashMap::new();
         let mut owners = on_parents(__query::<P>(), parents).retyped::<()>().called_at(location);
+        if related.uses_write_connection() {
+            owners = owners.use_write_connection();
+        }
         if let Some(value) = self.correlated_aggregate(&related, &owners.on, &through, aggregate, location)? {
             if self.parent_column != P::META.key.name() {
                 owners.select.group_by = vec![self.parent_column()];
@@ -2531,6 +2553,7 @@ where
     if keys.is_empty() {
         return Ok(Vec::new());
     }
+    let use_write_connection = query.uses_write_connection();
     let loaders = query.eager.clone();
     let mut rows = query.model_rows().called_at(location);
     rows.select.columns.push(through.clone().alias(THROUGH));
@@ -2552,7 +2575,7 @@ where
         .into_iter()
         .map(|Related(key, model, join)| ((key, join), model))
         .unzip();
-    load_all(&loaders, &mut models, location).await?;
+    load_all(&loaders, &mut models, use_write_connection, location).await?;
 
     Ok(rows
         .into_iter()
