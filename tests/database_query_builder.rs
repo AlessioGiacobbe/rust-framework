@@ -1510,6 +1510,14 @@ async fn json_paths() -> laravel::Result<()> {
             .to_string()
             .contains("JSON path key")
     );
+    let price: Decimal = "1.50".parse()?;
+    json_user.update(values! { "options->price": price }).await?;
+    let options = json_user
+        .value::<String>("options")
+        .await?
+        .unwrap_or_default()
+        .replace(' ', "");
+    assert!(options.contains(r#""price":1.50"#), "{options}");
     json_user.delete().await?;
 
     // A column that holds NULL starts from an empty document...
