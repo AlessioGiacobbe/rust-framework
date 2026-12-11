@@ -402,7 +402,9 @@ impl Ddl {
                 };
                 clauses.push(format!("alter column {name} {nullability}"));
                 match &column.value {
+                    // PostgreSQL drops a default before it changes the type, and casts one it keeps...
                     Some(ColumnValue::Default(_) | ColumnValue::CurrentTimestamp) => {
+                        clauses.push(format!("alter column {name} drop default"));
                         clauses.push(format!("alter column {name} set default {}", self.default(column)?));
                     }
                     Some(ColumnValue::Stored(_) | ColumnValue::Virtual(_)) => unreachable!(),

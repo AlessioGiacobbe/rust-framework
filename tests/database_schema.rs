@@ -330,7 +330,7 @@ fn changing_columns_compiles_for_postgres() {
         sql(&postgres().schema().alter("users", changed_columns)),
         [
             r#"alter table "users" alter column "name" type varchar(50), alter column "name" drop not null, alter column "name" drop default"#,
-            r#"alter table "users" alter column "votes" type integer, alter column "votes" set not null, alter column "votes" set default 5"#,
+            r#"alter table "users" alter column "votes" type integer, alter column "votes" set not null, alter column "votes" drop default, alter column "votes" set default 5"#,
             r#"comment on column "users"."name" is null"#,
             r#"comment on column "users"."votes" is E'Up minus down'"#,
         ]
@@ -1146,6 +1146,30 @@ async fn execution_contract(db: Connection) -> laravel::Result<()> {
         "the new values are still checked"
     );
     assert_eq!(tickets().pluck::<i64>("id").await?, [1, 2]);
+    // So is turning an integer flag into a boolean, whose old default PostgreSQL can't cast to it...
+    db.schema()
+        .alter("sb_tickets", |table| {
+            table.integer("urgent").default(1);
+        })
+        .await?;
+    db.schema()
+        .alter("sb_tickets", |table| {
+            table
+                .boolean("urgent")
+                .default(false)
+                .change()
+                .using(db::raw!("urgent <> 0"));
+        })
+        .await?;
+    tickets().insert(values! { status: "open" }).await?;
+    assert_eq!(tickets().filter(col("urgent").eq(true)).count().await?, 2);
+    assert_eq!(
+        tickets()
+            .filter(col("status").eq("open"))
+            .value::<bool>("urgent")
+            .await?,
+        Some(false)
+    );
 
     db.schema()
         .alter("sb_tickets", |table| {
