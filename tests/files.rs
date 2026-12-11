@@ -115,6 +115,17 @@ async fn ranges_of_a_file_can_be_requested() {
 }
 
 #[tokio::test]
+async fn a_request_for_several_ranges_gets_the_whole_file() {
+    app()
+        .get("/report")
+        .header("range", "bytes=0-1,4-5")
+        .await
+        .assert_ok()
+        .assert_header("content-length", "14")
+        .assert_see("Revenue is up.");
+}
+
+#[tokio::test]
 async fn files_can_be_the_response_to_any_method() {
     app()
         .post("/report/export")

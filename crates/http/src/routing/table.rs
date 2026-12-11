@@ -774,11 +774,14 @@ fn compile_fallback<B: BoundaryLayer>(
         async move {
             match unmatched(request).await {
                 Ok(response) => response,
-                Err(request) => static_files
-                    .oneshot(request)
-                    .await
-                    .expect("file serving is infallible")
-                    .into_response(),
+                Err(mut request) => {
+                    crate::http::file::ignore_multiple_ranges(request.headers_mut());
+                    static_files
+                        .oneshot(request)
+                        .await
+                        .expect("file serving is infallible")
+                        .into_response()
+                }
             }
         }
     })

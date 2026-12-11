@@ -87,6 +87,18 @@ async fn static_files_are_in_its_public_directory() {
         .assert_see("User-agent: *");
 }
 
+#[tokio::test]
+async fn a_request_for_several_ranges_of_a_static_file_gets_the_whole_file() {
+    let root = root("public-ranges");
+
+    app(&root)
+        .get("/robots.txt")
+        .header("range", "bytes=0-1,4-5")
+        .await
+        .assert_ok()
+        .assert_see("User-agent: *");
+}
+
 #[cfg(feature = "minijinja")]
 #[tokio::test]
 async fn the_root_view_is_in_its_resources_directory() {
