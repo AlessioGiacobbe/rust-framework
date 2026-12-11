@@ -536,16 +536,18 @@ pub fn __destroy<M: Model>(
     }
 }
 
+/// Reads `model`'s row from the writer, as `__refresh` also does, so a lagging replica can't
+/// return an old row.
 #[doc(hidden)]
 #[track_caller]
 pub fn __fresh<M: Model>(model: &M) -> impl Future<Output = Result<Option<M>>> + Send + use<M> {
-    query_of(model).find(key_of(model))
+    query_of(model).use_write_connection().find(key_of(model))
 }
 
 #[doc(hidden)]
 #[track_caller]
 pub fn __refresh<M: Model>(model: &M) -> impl Future<Output = Result<M>> + Send + use<M> {
-    query_of(model).find_or_fail(key_of(model))
+    query_of(model).use_write_connection().find_or_fail(key_of(model))
 }
 
 #[doc(hidden)]

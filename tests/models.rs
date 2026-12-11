@@ -1913,6 +1913,61 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
     .await
 }
 
+#[tokio::test]
+async fn fresh_refresh_and_update_values_read_from_the_writer() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().to_owned();
+    let app = Application::configure()
+        .replace_env(laravel::config::Env::default())
+        .with_config(move |config, _| {
+            config.app.base_path = base;
+            config.database.default = "primary".into();
+            let mut primary = ConnectionConfig::new("sqlite://unused/never.sqlite");
+            primary.write = Some(Endpoint::new("sqlite://writer.sqlite?mode=rwc"));
+            primary.read = Some(Endpoint::new("sqlite://reader.sqlite?mode=rwc"));
+            primary.sticky = false;
+            config.database.add_connection("primary", primary);
+            config
+                .database
+                .add_connection("writer", ConnectionConfig::new("sqlite://writer.sqlite?mode=rwc"));
+            config
+                .database
+                .add_connection("reader", ConnectionConfig::new("sqlite://reader.sqlite?mode=rwc"));
+        })
+        .create();
+
+    app.scope(async || {
+        for (name, contestant) in [("writer", "Primary"), ("reader", "Replica")] {
+            let connection = db::connection(name)?;
+            connection
+                .schema()
+                .create("contestants", |table| {
+                    table.id();
+                    table.string("name");
+                    table.string("email").unique();
+                })
+                .await?;
+            connection
+                .table("contestants")
+                .insert(db::values! { name: contestant, email: "taylor@laravel.com" })
+                .await?;
+        }
+
+        let mut contestant = Contestant::query().use_write_connection().find_or_fail(1).await?;
+        assert_eq!(contestant.name, "Primary");
+        let fresh = contestant.fresh().await?.map(|fresh| fresh.name);
+        assert_eq!(fresh.as_deref(), Some("Primary"), "`fresh` reads the writer's row");
+        contestant.name = "Edited".to_owned();
+        contestant.refresh().await?;
+        assert_eq!(contestant.name, "Primary", "`refresh` reads the writer's row");
+
+        contestant.update_values(db::values! { name: "Updated" }).await?;
+        assert_eq!(contestant.name, "Updated", "`update_values` reloads the row it wrote");
+        Ok(())
+    })
+    .await
+}
+
 #[derive(Clone, Debug, Authenticatable)]
 pub struct Account {
     id: i64,
