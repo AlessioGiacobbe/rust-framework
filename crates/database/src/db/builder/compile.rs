@@ -789,12 +789,18 @@ impl Compiler<'_> {
     /// Read the value at a JSON path as text, or as `jsonb` on PostgreSQL when `jsonb` is set.
     fn json_read(&mut self, path: &JsonPath, jsonb: bool) -> Result<()> {
         match self.driver {
+            // `->` reads a JSON null as the `jsonb` value `null`, which compares like any other value,
+            // so `nullif` reads it as NULL, as `->>` does.
+            Driver::Postgres if jsonb => {
+                self.sql.push_str("nullif(");
+                self.column_name(&path.column);
+                self.sql.push_str("::jsonb");
+                self.json_arrows(&path.keys, false)?;
+                self.sql.push_str(", 'null'::jsonb)");
+            }
             Driver::Postgres => {
                 self.column_name(&path.column);
-                if jsonb {
-                    self.sql.push_str("::jsonb");
-                }
-                self.json_arrows(&path.keys, !jsonb)?;
+                self.json_arrows(&path.keys, true)?;
             }
             // `json_unquote` reads a JSON null as the text "null". Comparing JSON types works under any collation.
             Driver::MySql | Driver::MariaDb => {

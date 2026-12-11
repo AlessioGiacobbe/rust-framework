@@ -1541,7 +1541,7 @@ async fn json_paths() -> laravel::Result<()> {
 async fn json_checks() -> laravel::Result<()> {
     db::table("qb_users")
         .insert([
-            values! { name: "Ada", email: "ada@json.test", options: json!({ "languages": ["en", "de"], "theme": null }) },
+            values! { name: "Ada", email: "ada@json.test", options: json!({ "languages": ["en", "de"], "theme": null, "size": null }) },
             values! { name: "Bo", email: "bo@json.test", options: json!({ "languages": ["fr"], "size": 2 }) },
             values! { name: "Cy", email: "cy@json.test", options: json!({ "languages": [], "theme": "dark" }) },
             values! { name: "Di", email: "di@json.test", options: json!({ "theme": "light" }) },
@@ -1601,6 +1601,9 @@ async fn json_checks() -> laravel::Result<()> {
         [None, None, Some("dark".to_owned()), Some("light".to_owned())]
     );
     assert_eq!(names(col("options->theme").ne("dark")).await?, ["Di"]);
+    assert_eq!(names(col("options->size").ne(3)).await?, ["Bo"]);
+    assert_eq!(names(col("options->size").lt(3)).await?, ["Bo"]);
+    assert_eq!(names(col("options->size").is_not_in([3])).await?, ["Bo"]);
     assert_eq!(names(col("options->theme").like("DARK")).await?, ["Cy"]);
     assert_eq!(
         names(col("options->theme").like_case_sensitive("DARK")).await?,
