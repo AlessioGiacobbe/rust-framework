@@ -116,6 +116,10 @@ pub(crate) async fn store_contract(app: &Application, cache: &Repository) -> lar
     );
 
     cache.put("report", "ready", MINUTE).await?;
+    assert!(
+        cache.touch("report", MINUTE).await?,
+        "a value touched to the expiration it has is still found"
+    );
     app.travel(Duration::from_secs(50));
     assert!(cache.touch("report", MINUTE).await?);
     app.travel(Duration::from_secs(50));
@@ -156,6 +160,10 @@ pub(crate) async fn store_contract(app: &Application, cache: &Repository) -> lar
     assert!(first.release().await?);
     assert!(!first.is_locked().await?);
     assert!(second.acquire().await?);
+    assert!(
+        second.refresh().await?,
+        "a lock refreshed to the expiration it has is still held"
+    );
 
     app.travel(Duration::from_secs(9));
     assert!(second.refresh().await?);

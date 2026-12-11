@@ -272,13 +272,11 @@ impl Store for DatabaseStore {
     }
 
     async fn touch(&self, key: &str, ttl: Duration) -> Result<bool> {
-        let touched = self
-            .values()?
-            .filter(col("key").eq(key) & col("expiration").gt(now()))
-            .update(values! { expiration: self.value_expiration(ttl)? })
-            .await?;
+        let expiration = self.value_expiration(ttl)?;
+        let live = self.values()?.filter(col("key").eq(key) & col("expiration").gt(now()));
+        let touched = live.clone().update(values! { expiration: expiration }).await?;
 
-        Ok(touched > 0)
+        Ok(touched > 0 || already_expires_at(live, expiration).await?)
     }
 
     async fn many(&self, keys: &[String]) -> Result<Vec<Option<String>>> {
@@ -359,13 +357,13 @@ impl Store for DatabaseStore {
     }
 
     async fn refresh_lock(&self, name: &str, owner: &str, ttl: Duration) -> Result<bool> {
-        let refreshed = self
+        let expiration = self.lock_expiration(ttl)?;
+        let held = self
             .locks()?
-            .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()))
-            .update(values! { expiration: self.lock_expiration(ttl)? })
-            .await?;
+            .filter(col("key").eq(name) & col("owner").eq(owner) & col("expiration").gt(now()));
+        let refreshed = held.clone().update(values! { expiration: expiration }).await?;
 
-        Ok(refreshed > 0)
+        Ok(refreshed > 0 || already_expires_at(held, expiration).await?)
     }
 
     async fn lock_owner(&self, name: &str) -> Result<Option<String>> {
@@ -375,6 +373,15 @@ impl Store for DatabaseStore {
             .value("owner")
             .await
     }
+}
+
+/// Whether one of the rows already expires at `expiration`. MySQL and MariaDB count only the rows an
+/// update changes, so an update that gives a row the expiration it has counts none.
+async fn already_expires_at(rows: Builder, expiration: Timestamp) -> Result<bool> {
+    rows.filter(col("expiration").eq(expiration))
+        .use_write_connection()
+        .exists()
+        .await
 }
 
 fn now() -> Timestamp {
