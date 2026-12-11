@@ -6,6 +6,8 @@
 
 use std::fmt::Write as _;
 
+use jiff::tz::Offset;
+
 use super::Operation;
 use super::blueprint::{
     Blueprint, ColumnDefinition, ColumnValue, Command, Deferral, ForeignKeyDefinition, IndexDefinition,
@@ -987,7 +989,7 @@ struct Literals {
 
 impl Parameters for Literals {
     fn write(&mut self, driver: Driver, sql: &mut String, value: Value<'static>) {
-        let written = literal(value).and_then(|literal| match (driver, literal) {
+        let written = literal(driver, value).and_then(|literal| match (driver, literal) {
             (Driver::MariaDb, Literal::Text(text)) if self.expression => expression_text(&text),
             (_, literal) => Ok(escape(driver, literal)?.as_str().to_owned()),
         });
@@ -1021,8 +1023,12 @@ fn quoted(text: &str) -> Option<String> {
 
 /// Values without a literal of their own, such as dates and decimals, are written as text, which
 /// each database converts to the column's type.
-fn literal(value: Value<'static>) -> Result<Literal<'static>> {
+fn literal(driver: Driver, value: Value<'static>) -> Result<Literal<'static>> {
     Ok(match value {
+        // MySQL and MariaDB reject a timestamp's `Z`, so write its date and time in UTC, as a bind does...
+        Value::Timestamp(Some(value)) if matches!(driver, Driver::MySql | Driver::MariaDb) => {
+            Literal::Text(Offset::UTC.to_datetime(value).to_string().into())
+        }
         Value::Boolean(value) => value.map_or(Literal::Null, Literal::Boolean),
         Value::SmallInteger(value) => value.map_or(Literal::Null, |value| Literal::Integer(value.into())),
         Value::Integer(value) => value.map_or(Literal::Null, |value| Literal::Integer(value.into())),

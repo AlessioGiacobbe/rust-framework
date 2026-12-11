@@ -1123,14 +1123,20 @@ async fn execution_contract(db: Connection) -> laravel::Result<()> {
 
     // Adding an enumeration value and widening an auto-incrementing key are common changes...
     db.schema().drop_if_exists("sb_tickets").await?;
+    let opened: laravel::time::Timestamp = "2026-01-02T03:04:05Z".parse()?;
     db.schema()
         .create("sb_tickets", |table| {
             table.increments("id");
             table.enumeration("status", ["open", "closed"]).default("open");
+            table.timestamp("opened_at").default(opened);
         })
         .await?;
     let tickets = || db.table("sb_tickets");
     tickets().insert(values! { status: "closed" }).await?;
+    assert_eq!(
+        tickets().value::<laravel::time::Timestamp>("opened_at").await?,
+        Some(opened)
+    );
     db.schema()
         .alter("sb_tickets", |table| {
             table.big_increments("id").change();
